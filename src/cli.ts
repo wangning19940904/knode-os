@@ -75,6 +75,7 @@ import { forgetSource, purgeArchived, purgeDisposed } from './lineage/purge.js';
 import { rebuild } from './lineage/rebuild.js';
 import { pruneShortSummaries, reconcileViews } from './wiki/pages.js';
 import { buildContextPack } from './pack/pack.js';
+import { buildPreflightMap, formatPreflightMap } from './pack/preflight.js';
 import { applySuggestion, optimizePacks } from './pack/learn.js';
 import { knowledgeStats, listSuggestions, setSuggestionStatus } from './store/queries.js';
 import { seedStockDemo } from './demo/stock.js';
@@ -1138,6 +1139,7 @@ program
   .command('pack <utterance>')
   .description('build a context pack: matched entities + docs/claims/datasets from the graph + live probe data + gap suggestions')
   .option('--json', 'raw JSON output')
+  .option('--compact', 'zero-LLM preflight knowledge map for Turn 0 coding-agent injection')
   .option('--no-record', 'do not record a pack_event (skews the learning loop)')
   .option('--as-of <iso>', 'system time: build the pack from what the knowledge base contained then')
   .option('--valid-at <iso>', 'world time: only claims valid at that instant')
@@ -1147,10 +1149,20 @@ program
   .option('--sources <list>', 'restrict to path prefixes, e.g. raw/docs/reports')
   .action(async (utterance, opts) => {
     const ctx = await createContext(dataDir());
+    const temporal = resolveTemporal({ asOf: opts.asOf, validAt: opts.validAt, validRange: opts.validRange, freshness: opts.freshness });
+    const filter = resolveScopeFilter({ kinds: list(opts.kinds), sources: list(opts.sources) });
+    if (opts.compact) {
+      const map = await buildPreflightMap(ctx, utterance, { temporal, filter });
+      if (opts.json) console.log(JSON.stringify(map, null, 2));
+      else console.log(formatPreflightMap(map) || '(no preflight hits)');
+      await ctx.datasources.closeAll();
+      await ctx.store.close();
+      return;
+    }
     const pack = await buildContextPack(ctx, utterance, {
       record: opts.record,
-      temporal: resolveTemporal({ asOf: opts.asOf, validAt: opts.validAt, validRange: opts.validRange, freshness: opts.freshness }),
-      filter: resolveScopeFilter({ kinds: list(opts.kinds), sources: list(opts.sources) }),
+      temporal,
+      filter,
     });
     if (opts.json) {
       console.log(JSON.stringify(pack, null, 2));
