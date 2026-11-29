@@ -319,13 +319,13 @@ describe('R2: the line holding the value asked for', () => {
   it('gives Ask the rows of a value question, in an excerpt passage after the others', async () => {
     const { llm, prompts } = recordingLlm();
     const question = `考虑以下公司的2024年财报：${COMPANIES.join('、')}。请回答 '交易性金融资产' 最高的公司是哪一个？`;
-    const res = await ask(store, config, embedder, llm, question, { mode: 'hybrid', track: false, widen: false });
+    const res = await ask(store, config, embedder, llm, question, { mode: 'vector', track: false, widen: false });
     expect(res.route.rows?.terms).toEqual(['交易性金融资产']);
     expect(res.route.rows!.documents).toBeGreaterThan(0);
     const rows = res.contexts.filter((c) => c.excerpt);
     expect(rows.every((c) => c.content.includes('交易性金融资产'))).toBe(true);
     expect(prompts[0]).toContain('excerpt');
-    const off = await ask(store, config, embedder, recordingLlm().llm, question, { mode: 'hybrid', track: false, widen: false, rows: false });
+    const off = await ask(store, config, embedder, recordingLlm().llm, question, { mode: 'vector', track: false, widen: false, rows: false });
     expect(off.route.rows).toBeUndefined();
   });
 });

@@ -15,6 +15,8 @@ import { optimizePacks } from '../pack/learn.js';
 import { distillRecipes, staleOrphanedRecipeSuggestions } from '../compiler/distill.js';
 import { evaluatePacks, writeEvalReport } from '../compiler/evaluate.js';
 import { writeRankerReport } from '../compiler/ranker.js';
+import { learnConfig } from '../learn/config.js';
+import { refreshMethodPlaybooks } from '../learn/methods.js';
 import { syncTraces, traceCollectionPaused } from '../traces/sync.js';
 import { SuggestionRow, TraceRow } from '../types.js';
 
@@ -168,6 +170,19 @@ export async function runDream(
     await staleOrphanedRecipeSuggestions(store);
   } catch (err) {
     progress(`learning loop failed: ${err instanceof Error ? err.message : err}`);
+  }
+
+  // procedural memory consolidation: fold verified learned-page facts into entity-type playbooks
+  try {
+    const learn = learnConfig(config);
+    if (learn.methods) {
+      const methodRefresh = await refreshMethodPlaybooks(store, store.dataDir, { autoAccept: learn.autoAccept });
+      if (methodRefresh.written.length || methodRefresh.suggested.length) {
+        progress(`learned methods: ${methodRefresh.methods.length} methods (${methodRefresh.written.length} written, ${methodRefresh.suggested.length} suggested)`);
+      }
+    }
+  } catch (err) {
+    progress(`method playbook refresh failed: ${err instanceof Error ? err.message : err}`);
   }
 
   await store.setMeta('last_dream', { at: new Date().toISOString(), report: reportPath, sessions: digests.length });
@@ -379,10 +394,27 @@ function heuristicSuggestions(agg: Aggregate, skills: string[]): NewSuggestion[]
     });
   }
   if (agg.topRequests.length >= 5) {
+    const topicCounts = new Map<string, number>();
+    const stopTopics = new Set(['please', 'check', 'about', 'what', 'which', 'where', 'with', 'from', 'that', 'this', 'have', 'does', 'when', 'how']);
+    for (const req of agg.topRequests) {
+      const seenInReq = new Set<string>();
+      for (const token of req.toLowerCase().match(/[a-z][a-z0-9_-]{3,}|[\u4e00-\u9fff]{2,6}/g) ?? []) {
+        if (stopTopics.has(token) || seenInReq.has(token)) continue;
+        seenInReq.add(token);
+        topicCounts.set(token, (topicCounts.get(token) ?? 0) + 1);
+      }
+    }
+    const recurringTopics = [...topicCounts.entries()]
+      .filter(([, count]) => count >= 2)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([topic, count]) => `${topic} (${count})`);
     out.push({
       kind: 'knowledge',
       title: 'Document the recurring request themes in the wiki',
-      body: 'Several user requests in the window look related (see report sample). Topics agents are asked about repeatedly belong in wiki/concepts so future sessions can search instead of re-deriving.',
+      body: recurringTopics.length > 0
+        ? `Recurring query themes detected across recent sessions: ${recurringTopics.join(', ')}. Compile them into wiki/concepts or entity playbooks so future sessions retrieve synthesized answers instead of re-deriving across multiple documents.`
+        : 'Several user requests in the window look related (see report sample). Topics agents are asked about repeatedly belong in wiki/concepts so future sessions can search instead of re-deriving.',
       evidence: agg.topRequests.slice(0, 3),
     });
   }

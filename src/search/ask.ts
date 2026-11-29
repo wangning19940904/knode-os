@@ -11,6 +11,8 @@ import { EnumeratedClaim, Enumeration, enumerateClaims, subjectTimelines, typesI
 import { asksForValue, metricTerms, rowExcerpts } from './rows.js';
 import { namedSubjects, Subject, subjectPassages } from './subjects.js';
 import { ComputedSet, computeClaimSet, SET_BUDGET_MS } from './claimset.js';
+import { tableFactsForAsk } from './table-facts.js';
+import { matchingMethodHints } from '../learn/methods.js';
 import { secondRound } from './second.js';
 import { asksLatest, newestSources } from './newest.js';
 import { PASSAGE_MAX, widenPassages } from './passages.js';
@@ -62,6 +64,10 @@ export interface AskRoute {
   subjects?: { named: number; covered: number; added: number; concepts: number; chars: number };
   /** For a question asking for a value: the documents whose lines naming its metric were added, and their characters (search/rows.ts). */
   rows?: { documents: number; chars: number; terms: string[] };
+  /** Structured statement table cells matched from `v_table_facts` (search/table-facts.ts). */
+  tableFacts?: { metrics: string[]; subjects: number; rows: number; cells: number };
+  /** Learned procedural reading-method hints injected from entity-type playbooks (learn/methods.ts). */
+  methodHints?: number;
   /** For a timeline: the subjects' folded chronologies (claims matched, entries, entries listed, subjects whose entries were ranked to fit). */
   timeline?: { subjects: number; matched: number; entries: number; listed: number; ranked: number };
 }
@@ -109,6 +115,10 @@ function computeSet(store: Store, question: string, routed: Pick<QuestionRoute, 
 /** The rule a computed set adds: its counts and values were computed in code over every matching claim. */
 const COMPUTED_RULE = `
 - The "Computed from the claims" section was computed in code over the claims of the scope it names that matched the question by the attributes and words it lists (each row is among the known facts marked "set", with its own kind and status): use its figures only where that match is what the question asks, and say which items it lists; a row from a source you were not shown in full is still evidence. What it says it left out (forecasts, replaced or other-unit figures) is not in its figures. If its scope or its match is not what the question asks, say so and answer from the rest.`;
+
+/** The rule structured table facts add: exact cells parsed from statement tables with scale and line anchor. */
+const TABLE_FACTS_RULE = `
+- Known facts of type "table" come directly from parsed statement tables with exact values, table scales (e.g. 单位：万元, in thousands; scaled = value × scaleFactor) and source line anchors (path#Lline). Prefer these exact scaled figures when computing sums, comparisons, rankings, or period changes, and cite their [n] references.`;
 
 /** The computed set as the prompt shows it: what was matched, where, and the lines of the answer. */
 function renderComputed(c: ComputedSet): string {
@@ -540,27 +550,49 @@ async function compose(env: RouteEnv, firstContexts: SearchResult[], firstRanked
   }
   // a question asking for a value: the lines of the documents in hand that name its metric (a filing is 87,000
   // characters, a passage 1,500, and the passage the search returned was the heading or the other period's table)
+  let methodHintBlock = '';
   if (env.opts.rows !== false && asksForValue(question)) {
     const names = env.subjects.filter((s) => !s.concept).map((s) => s.text);
+    const terms = metricTerms(question, names);
     const rows = await rowExcerpts(env.store, question, contexts, { names, visible: shownOf }).catch(() => []);
     if (rows.length) {
       contexts = [...contexts, ...rows];
-      routed = { ...routed, rows: { documents: rows.length, chars: rows.reduce((n, r) => n + r.content.length, 0), terms: metricTerms(question, names) } };
+      routed = { ...routed, rows: { documents: rows.length, chars: rows.reduce((n, r) => n + r.content.length, 0), terms } };
     }
+    const hints = matchingMethodHints(env.store.dataDir, question, terms);
+    if (hints.length > 0) {
+      routed = { ...routed, methodHints: hints.length };
+      methodHintBlock = `\n\n# Learned reading methods\nVerified locations and unit conventions from prior checked answers:\n${hints.join('\n')}`;
+    }
+  }
+  // structured statement table cells (v_table_facts): lossless values with scale and line refs across all named companies
+  const tableResult = env.opts.rows !== false
+    ? await tableFactsForAsk(env.store, question, env.subjects, {
+        embedder: env.embedder,
+        paths: [...new Set(contexts.map((c) => c.path).filter((p) => p.startsWith('raw/docs/')))],
+      }).catch(() => null)
+    : null;
+  if (tableResult) {
+    routed = { ...routed, tableFacts: tableResult.summary };
   }
   // the computed set's rows lead the facts; what else was ranked follows, without repeating them
   const setRows = computed ? computedFacts(computed) : [];
   const inSet = new Set(setRows.map((f) => f.id));
+  const tableRows = tableResult ? tableResult.facts : [];
+  const inTable = new Set(tableRows.map((f) => f.id));
   // a computed set's rows count toward the enumerate limit: the facts listed stay within it
-  const facts = [...setRows, ...ranked.filter((f) => !inSet.has(f.id))].slice(0, computed ? Math.max(env.router.enumerateLimit, setRows.length) : undefined);
+  const facts = [...tableRows, ...setRows, ...ranked.filter((f) => !inSet.has(f.id) && !inTable.has(f.id))].slice(
+    0,
+    computed ? Math.max(env.router.enumerateLimit, setRows.length + tableRows.length) : undefined,
+  );
   // a set asked for and left uncomputed for time is said, in the prompt, the route and the gaps
   const overBudget = !computed && env.spent.ms !== undefined ? (env.spent as Required<SpentBudget>) : null;
-  const extra = `${counts}${computed ? renderComputed(computed) : overBudget ? renderOverBudget(overBudget) : ''}`;
+  const extra = `${counts}${computed ? renderComputed(computed) : overBudget ? renderOverBudget(overBudget) : ''}${methodHintBlock}`;
   const route: AskRoute = computed
     ? { ...routed, computed: { op: computed.op, scope: computed.scope, matched: computed.matched, items: computed.items, rows: setRows.length, ms: computed.ms } }
     : overBudget ? { ...routed, computedSkipped: { why: 'over its time budget', ...overBudget } } : routed;
   const budgetGap = overBudget ? [OVER_BUDGET_GAP] : [];
-  const system = `${ASK_SYSTEM}${route.enumerated ? ENUMERATED_RULE : ''}${computed ? COMPUTED_RULE : ''}${contexts.some((c) => c.newest) ? NEWEST_RULE : ''}`;
+  const system = `${ASK_SYSTEM}${route.enumerated ? ENUMERATED_RULE : ''}${computed ? COMPUTED_RULE : ''}${tableResult ? TABLE_FACTS_RULE : ''}${contexts.some((c) => c.newest) ? NEWEST_RULE : ''}`;
   // what a reference number stands for: the chunks first, then the facts
   const refs = [
     ...contexts.map((c) => ({ path: c.path, chunkId: c.chunkId })),

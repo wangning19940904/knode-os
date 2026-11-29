@@ -6,6 +6,7 @@ import { PACKS_DIR } from '../fs/layout.js';
 import { readMatter } from '../markdown.js';
 import { DEFAULT_PLAYBOOK, parsePlaybook } from '../pack/playbook.js';
 import type { Store } from '../store/db.js';
+import { labelKey } from '../tables/labels.js';
 import { LearnConfig } from './config.js';
 import { answerFigures, figureOnLine, numbersIn, scaleDeclaration } from './numbers.js';
 import { learnedPages } from './revalidate.js';
@@ -152,6 +153,61 @@ export async function methodObservations(store: Store, dataDir: string): Promise
     }
   }
   return out;
+}
+
+/**
+ * Return concise learned reading-method bullets from entity-type playbooks
+ * (`config/packs/*.md`) whose attribute matches a question or its metric terms.
+ * Deterministic and zero-LLM; feeds procedural memory into `ask`.
+ */
+export function matchingMethodHints(dataDir: string, question: string, metricCandidates: string[] = [], limit = 6): string[] {
+  const dir = safePath(dataDir, PACKS_DIR);
+  if (!fs.existsSync(dir)) return [];
+  const foldedQuestion = fold(question);
+  const foldedCandidates = metricCandidates.map((term) => fold(term)).filter((term) => term.length >= 2);
+  const canonicalCandidates = new Set(
+    metricCandidates
+      .map((term) => labelKey(term))
+      .filter((key) => key.length >= 2),
+  );
+  const hits: string[] = [];
+  const seen = new Set<string>();
+  let files: string[];
+  try {
+    files = fs.readdirSync(dir).filter((name) => name.endsWith('.md')).sort();
+  } catch {
+    return [];
+  }
+  for (const fileName of files) {
+    let content: string;
+    try {
+      content = fs.readFileSync(path.join(dir, fileName), 'utf8');
+    } catch {
+      continue;
+    }
+    const startIdx = content.indexOf(METHODS_BEGIN);
+    const endIdx = content.indexOf(METHODS_END);
+    if (startIdx < 0 || endIdx <= startIdx) continue;
+    const region = content.slice(startIdx + METHODS_BEGIN.length, endIdx);
+    for (const rawLine of region.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      const attrMatch = /^- \*\*(.+?)\*\*/.exec(line);
+      if (!attrMatch) continue;
+      const attr = attrMatch[1].trim();
+      const foldedAttr = fold(attr);
+      if (!foldedAttr) continue;
+      const attrCanonical = labelKey(attr);
+      const matched =
+        foldedQuestion.includes(foldedAttr) ||
+        foldedCandidates.some((cand) => cand.includes(foldedAttr) || foldedAttr.includes(cand)) ||
+        (attrCanonical.length >= 2 && canonicalCandidates.has(attrCanonical));
+      if (!matched || seen.has(line)) continue;
+      seen.add(line);
+      hits.push(line);
+      if (hits.length >= limit) return hits;
+    }
+  }
+  return hits;
 }
 
 /** Observations grouped into methods: one per kind of document, attribute and place; checked on how many documents. */
