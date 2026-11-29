@@ -118,7 +118,7 @@ export async function refineWiki(
     progress(`entity resolution failed: ${err instanceof Error ? err.message : err}`);
   }
   try {
-    stats.mergeCandidates = (await auditDuplicateEntities({ store, embedder: ctx.embedder, config, llm }, { onProgress: progress })).suggested;
+    stats.mergeCandidates = (await auditDuplicateEntities({ store, embedder: ctx.embedder, config, llm }, { pairsPerCall: 10, onProgress: progress })).suggested;
   } catch (err) {
     progress(`dedupe audit failed: ${err instanceof Error ? err.message : err}`);
   }
@@ -146,7 +146,7 @@ export async function refineWiki(
     progress(`claim state failed: ${err instanceof Error ? err.message : err}`);
   }
   try {
-    const merged = await auditDuplicateClaims({ store, embedder: ctx.embedder, config, llm }, { onProgress: progress });
+    const merged = await auditDuplicateClaims({ store, embedder: ctx.embedder, config, llm }, { pairsPerCall: 24, onProgress: progress });
     stats.claimsMerged = merged.merged;
   } catch (err) {
     progress(`claim merge failed: ${err instanceof Error ? err.message : err}`);

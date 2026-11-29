@@ -105,7 +105,7 @@ export function startFollowUp(ctx: AppContext, scheduler: LabelingScheduler, opt
     const reviewCtx = { store: ctx.store, embedder: opts.embedder ?? ctx.embedder, config: ctx.config, llm: ctx.llm, judge: opts.judge };
     if (batch.entityIds.length) {
       try {
-        const r = await auditDuplicateEntities(reviewCtx, { focus: [...new Set(batch.entityIds)], onProgress: log });
+        const r = await auditDuplicateEntities(reviewCtx, { focus: [...new Set(batch.entityIds)], pairsPerCall: 10, onProgress: log });
         if (r.suggested || r.autoMerged || r.llmRejected) parts.push(`resolve: ${r.suggested} merge suggestions${r.autoMerged ? `, ${r.autoMerged} merged` : ''}${r.llmRejected ? `, ${r.llmRejected} rejected` : ''}${r.leftToPerson ? `, ${r.leftToPerson} remote verdicts left to a person` : ''}`);
       } catch (err) {
         log(`resolve failed: ${err instanceof Error ? err.message : err}`);
@@ -113,7 +113,7 @@ export function startFollowUp(ctx: AppContext, scheduler: LabelingScheduler, opt
     }
     if (batch.claimIds.length) {
       try {
-        const r = await auditDuplicateClaims(reviewCtx, { focus: [...new Set(batch.claimIds)], onProgress: log });
+        const r = await auditDuplicateClaims(reviewCtx, { focus: [...new Set(batch.claimIds)], pairsPerCall: 24, onProgress: log });
         if (r.merged || r.suggested || r.conflicts) parts.push(`claims: ${r.merged} merged, ${r.suggested} suggestions, ${r.conflicts} contradictions${r.leftToPerson ? ` (${r.leftToPerson} remote verdicts left to a person)` : ''}`);
       } catch (err) {
         log(`claim merge failed: ${err instanceof Error ? err.message : err}`);

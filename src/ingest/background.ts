@@ -96,7 +96,7 @@ async function runDocumentPassUnlocked(ctx: AppContext, opts: DocumentPassOption
     try {
       resolve = await auditDuplicateEntities(
         { store: ctx.store, embedder: ctx.embedder, config, llm: ctx.llm },
-        { focus: extracted.touched, onProgress: progress },
+        { focus: extracted.touched, pairsPerCall: 10, onProgress: progress },
       );
     } catch (err) {
       progress(`resolve failed: ${err instanceof Error ? err.message : err}`);
@@ -108,7 +108,7 @@ async function runDocumentPassUnlocked(ctx: AppContext, opts: DocumentPassOption
     try {
       claims = await auditDuplicateClaims(
         { store: ctx.store, embedder: ctx.embedder, config, llm: ctx.llm },
-        { focus: extracted.touchedClaims, onProgress: progress },
+        { focus: extracted.touchedClaims, pairsPerCall: 24, onProgress: progress },
       );
     } catch (err) {
       progress(`claim merge failed: ${err instanceof Error ? err.message : err}`);

@@ -48,6 +48,8 @@ export interface DedupeOptions {
    * among the vectors already cached.
    */
   focus?: string[];
+  /** Pairs judged per LLM call (default 1; pass 8–12 in batch builds to cut judge calls ~10x). */
+  pairsPerCall?: number;
 }
 
 export interface DedupeStats {
@@ -312,23 +314,62 @@ export async function auditDuplicateEntities(
   const judge = ctx.judge ?? (ctx.llm ? directJudge(ctx.llm, review?.directConcurrency ?? 1) : null);
   if (judgeMode !== 'off' && judge?.enabled) {
     const judged = ranked.slice(0, review?.maxJudgedPerRun ?? 30);
-    const calls: JudgeCall[] = [];
-    for (const [, c] of judged) {
-      const prompt = await judgePrompt(store, c.a, c.b);
-      calls.push({ label: `${c.a.name} / ${c.b.name}`, messages: [{ role: 'system', content: prompt.system }, { role: 'user', content: prompt.user }], maxTokens: 300 });
-    }
-    const answers = await judge.run(calls);
-    answers.forEach((answer, i) => {
-      const [id, c] = judged[i];
-      try {
-        if (!answer.ok) throw new Error(answer.error);
-        const raw = jsonFromReply<{ same?: unknown; confidence?: unknown; reason?: unknown }>(answer.text);
-        verdicts.set(id, { same: raw.same === true, confidence: Math.max(0, Math.min(1, Number(raw.confidence) || 0)), reason: String(raw.reason ?? '').slice(0, 600), model: answer.model });
-        stats.judged++;
-      } catch (err) {
-        progress(`dedupe: judge failed for ${c.a.name} / ${c.b.name}: ${err instanceof Error ? err.message : err}`);
+    const per = Math.max(1, Math.floor(opts.pairsPerCall ?? 1));
+    if (per === 1 || judged.length <= 1) {
+      const calls: JudgeCall[] = [];
+      for (const [, c] of judged) {
+        const prompt = await judgePrompt(store, c.a, c.b);
+        calls.push({ label: `${c.a.name} / ${c.b.name}`, messages: [{ role: 'system', content: prompt.system }, { role: 'user', content: prompt.user }], maxTokens: 300 });
       }
-    });
+      const answers = await judge.run(calls);
+      answers.forEach((answer, i) => {
+        const [id, c] = judged[i];
+        try {
+          if (!answer.ok) throw new Error(answer.error);
+          const raw = jsonFromReply<{ same?: unknown; confidence?: unknown; reason?: unknown }>(answer.text);
+          verdicts.set(id, { same: raw.same === true, confidence: Math.max(0, Math.min(1, Number(raw.confidence) || 0)), reason: String(raw.reason ?? '').slice(0, 600), model: answer.model });
+          stats.judged++;
+        } catch (err) {
+          progress(`dedupe: judge failed for ${c.a.name} / ${c.b.name}: ${err instanceof Error ? err.message : err}`);
+        }
+      });
+    } else {
+      const batches: typeof judged[] = [];
+      for (let i = 0; i < judged.length; i += per) batches.push(judged.slice(i, i + per));
+      const calls: JudgeCall[] = [];
+      for (const batch of batches) {
+        const prompt = await batchJudgePrompt(store, batch.map(([, c]) => c));
+        calls.push({
+          label: `entity batch (${batch.length})`,
+          messages: [{ role: 'system', content: prompt.system }, { role: 'user', content: prompt.user }],
+          maxTokens: Math.min(2400, 180 * batch.length + 120),
+        });
+      }
+      const answers = await judge.run(calls);
+      answers.forEach((answer, bi) => {
+        const batch = batches[bi];
+        try {
+          if (!answer.ok) throw new Error(answer.error);
+          const raw = jsonFromReply<{ verdicts?: { index?: unknown; same?: unknown; confidence?: unknown; reason?: unknown }[] }>(answer.text);
+          const list = Array.isArray(raw.verdicts) ? raw.verdicts : [];
+          for (const item of list) {
+            const idx = Number(item.index) - 1;
+            if (!Number.isInteger(idx) || idx < 0 || idx >= batch.length) continue;
+            const [id] = batch[idx];
+            if (verdicts.has(id)) continue;
+            verdicts.set(id, {
+              same: item.same === true,
+              confidence: Math.max(0, Math.min(1, Number(item.confidence) || 0)),
+              reason: String(item.reason ?? '').slice(0, 600),
+              model: answer.model,
+            });
+            stats.judged++;
+          }
+        } catch (err) {
+          progress(`dedupe: batch judge failed for ${batch.length} pairs: ${err instanceof Error ? err.message : err}`);
+        }
+      });
+    }
   }
 
   for (const [id, c] of ranked) {
@@ -398,6 +439,24 @@ async function judgePrompt(store: Store, a: EntityLite, b: EntityLite): Promise<
     ...(await excerptsFor(store, e.id)).map((x) => `  excerpt: ${x}`),
   ].filter(Boolean).join('\n');
   return { system, user: `${await describe('Entity A', a)}\n\n${await describe('Entity B', b)}` };
+}
+
+async function batchJudgePrompt(
+  store: Store,
+  pairs: readonly { a: EntityLite; b: EntityLite }[],
+): Promise<{ system: string; user: string }> {
+  const system = `You decide for each numbered pair of entities in a knowledge graph whether they denote the same real-world thing (the same company, person, product …), not merely related things. A parent company and its subsidiary, a company and its product, a fund and its manager are DIFFERENT. Respond with JSON only: {"verdicts":[{"index":1,"same":true|false,"confidence":0.0-1.0,"reason":"one concise sentence"}]}`;
+  const describe = async (label: string, entity: EntityLite) => [
+    `  ${label}: ${entity.name} (${entity.type})`,
+    entity.aliases?.length ? `    aliases: ${entity.aliases.slice(0, 5).join(', ')}` : null,
+    entity.description ? `    description: ${entity.description.slice(0, 200)}` : null,
+    ...(await excerptsFor(store, entity.id, 1)).map((x) => `    excerpt: ${x.slice(0, 220)}`),
+  ].filter(Boolean).join('\n');
+  const blocks: string[] = [];
+  for (let i = 0; i < pairs.length; i++) {
+    blocks.push(`Pair ${i + 1}:\n${await describe('Entity A', pairs[i].a)}\n${await describe('Entity B', pairs[i].b)}`);
+  }
+  return { system, user: blocks.join('\n\n') };
 }
 
 /** File one merge candidate found outside the audit (a verify page's sameAs), or record a notSameAs decision. */

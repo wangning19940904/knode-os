@@ -28,7 +28,7 @@ import { DocumentRow } from '../types.js';
 import { entitiesIndex, entitiesShelf, NavPageKind, overviewHoldings, pagesIndex, pagesShelf, sourcesIndex, sourcesShelf, wikiContents } from './nav-views.js';
 import { hasRegions, renderRegion, replaceRegion, splitRegions } from './regions.js';
 import { CORPUS_GENERATORS, CorpusPageKind } from './corpus-views.js';
-import { asSummaryLanguage, detectSummaryLanguage, documentChars, isShortDocument, planSummary, produceSummary, summaryMinChars, summaryScaffold } from './summary.js';
+import { asSummaryLanguage, detectSummaryLanguage, documentChars, isShortDocument, planSummary, produceSummary, SummaryLanguage, summaryMinChars, summaryScaffold } from './summary.js';
 import { sha16 } from '../digest.js';
 
 /**
@@ -482,6 +482,43 @@ async function summaryBody(ctx: PagesContext, pagePath: string, doc: DocumentRow
  * database: they are the page's deps, so a re-extraction re-renders the page
  * from the cached body without a model call.
  */
+interface SummaryTableAnchor {
+  table_no: number;
+  table_title: string | null;
+  scale: string | null;
+  start_line: number;
+  end_line: number;
+  row_count: number;
+}
+
+async function summaryTableAnchors(store: Store, doc: DocumentRow): Promise<SummaryTableAnchor[]> {
+  return store
+    .query<SummaryTableAnchor>(
+      `SELECT table_no, MIN(table_title) AS table_title, MIN(scale) AS scale,
+              MIN(line)::int AS start_line, MAX(line)::int AS end_line, COUNT(DISTINCT line)::int AS row_count
+       FROM v_table_facts
+       WHERE document_id = $1
+       GROUP BY table_no
+       ORDER BY table_no ASC
+       LIMIT 30`,
+      [doc.id],
+    )
+    .catch(() => []);
+}
+
+function renderSummaryTables(docPath: string, anchors: SummaryTableAnchor[], language: SummaryLanguage): string | null {
+  if (!anchors.length) return null;
+  const heading = language === 'zh' ? '报表定位' : language === 'ja' ? '表アンカー' : language === 'ko' ? '표 위치' : 'Statement tables';
+  const lines = [`## ${heading}`, ''];
+  for (const anchor of anchors) {
+    const name = anchor.table_title?.trim() || `Table ${anchor.table_no}`;
+    const scale = anchor.scale ? ` (${anchor.scale})` : '';
+    const range = anchor.start_line === anchor.end_line ? `L${anchor.start_line}` : `L${anchor.start_line}-L${anchor.end_line}`;
+    lines.push(`- ${name}${scale} — ${anchor.row_count} rows · \`${docPath}#${range}\``);
+  }
+  return lines.join('\n');
+}
+
 const sourceSummary: PageGenerator = {
   kind: 'source_summary',
   version: 3,
@@ -501,13 +538,14 @@ const sourceSummary: PageGenerator = {
     // threshold is archived when its document next changes (`wiki prune-summaries` sweeps the rest)
     if (await isShortDocument(ctx.store, ctx.dataDir, doc, summaryMinChars(ctx.config))) return null;
     const { claims, total } = await summaryClaims(ctx.store, doc);
+    const tables = await summaryTableAnchors(ctx.store, doc);
     return {
       deps: [
         { kind: 'document', id: doc.path, required: true, sha: doc.sha256 },
         ...claims.map((c) => ({ kind: 'claim' as const, id: c.id, sha: c.fold_sha })),
       ],
-      inputsSha: sha16(['source_summary@3', doc.sha256, total, claims.map((c) => [c.fold_sha, c.superseded_by])]),
-      data: { doc, claims, total },
+      inputsSha: sha16(['source_summary@4', doc.sha256, total, claims.map((c) => [c.fold_sha, c.superseded_by]), tables.map((t) => [t.table_no, t.start_line, t.end_line, t.row_count])]),
+      data: { doc, claims, total, tables },
     };
   },
   async render(ctx, pagePath, plan) {
@@ -528,6 +566,7 @@ const sourceSummary: PageGenerator = {
     const title = doc.title ?? path.basename(doc.path);
     const claims = (plan.data.claims as SummaryClaim[] | undefined) ?? [];
     const total = (plan.data.total as number | undefined) ?? claims.length;
+    const tables = (plan.data.tables as SummaryTableAnchor[] | undefined) ?? [];
     return {
       frontmatter: {
         title,
@@ -540,7 +579,11 @@ const sourceSummary: PageGenerator = {
         knode: knodeMeta('source_summary', { documents: [doc.path] }),
       },
       // a document without claims has no section, and one that had a section loses it
-      regions: { body: cached.body.trim(), claims: renderSummaryClaims(claims, total, summaryScaffold(language).claims) },
+      regions: {
+        body: cached.body.trim(),
+        tables: renderSummaryTables(doc.path, tables, language),
+        claims: renderSummaryClaims(claims, total, summaryScaffold(language).claims),
+      },
     };
   },
 };

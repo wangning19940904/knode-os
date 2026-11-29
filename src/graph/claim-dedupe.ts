@@ -47,6 +47,8 @@ export interface ClaimDedupeOptions {
   numberThreshold?: number;
   /** Pairs per judge call. */
   pairsPerCall?: number;
+  /** Cap on judged pairs during focused incremental passes (default 120), preventing N passes × full cap explosions. */
+  focusMaxJudged?: number;
   /**
    * The claim-state rules that settle a series without the judge (docs/design/29):
    * on unless false, which reproduces the audit before them — for measuring them.
@@ -832,6 +834,26 @@ async function loadClaimBatch(store: Store, batch: SubjectBatch, focusIds: Set<s
   return { own, swapped };
 }
 
+function statementBigramJaccard(left: string, right: string): number {
+  const norm = (text: string) => text.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
+  const leftNorm = norm(left);
+  const rightNorm = norm(right);
+  if (!leftNorm || !rightNorm) return 0;
+  if (leftNorm === rightNorm) return 1;
+  if (leftNorm.length < 2 || rightNorm.length < 2) return 0;
+  const bigrams = (text: string) => {
+    const set = new Set<string>();
+    for (let idx = 0; idx < text.length - 1; idx++) set.add(text.slice(idx, idx + 2));
+    return set;
+  };
+  const setA = bigrams(leftNorm);
+  const setB = bigrams(rightNorm);
+  let overlap = 0;
+  for (const gram of setA) if (setB.has(gram)) overlap++;
+  const union = setA.size + setB.size - overlap;
+  return union > 0 ? overlap / union : 0;
+}
+
 export async function auditDuplicateClaims(
   /** `judge`: where the judge calls go (src/work/judge.ts); absent, the Judge route `llm`, one call at a time. */
   ctx: { store: Store; embedder: EmbeddingProvider; config: KnodeConfig; llm?: LlmClient; judge?: JudgeRunner },
@@ -843,7 +865,10 @@ export async function auditDuplicateClaims(
   const mode = config.review?.claimMerge ?? 'auto';
   if (mode === 'off') return stats;
   const minConfidence = config.review?.claimMergeMinConfidence ?? 0.9;
-  const maxJudged = Math.max(0, config.review?.claimMergeMaxJudgedPerRun ?? 1200);
+  const baseMaxJudged = Math.max(0, config.review?.claimMergeMaxJudgedPerRun ?? 1200);
+  const maxJudged = opts.focus?.length
+    ? Math.min(baseMaxJudged, Math.max(0, opts.focusMaxJudged ?? 120))
+    : baseMaxJudged;
   const llmMin = config.review?.llmMinConfidence ?? 0.6;
   const threshold = opts.threshold ?? 0.85;
   const numberThreshold = opts.numberThreshold ?? 0.7;
@@ -1097,11 +1122,26 @@ export async function auditDuplicateClaims(
         stats.differentTime++;
         continue;
       }
+      const na = numbersIn(a);
+      const nb = numbersIn(b);
+      const numbersMatch = (na.length === 0 && nb.length === 0) || (na.length > 0 && nb.length > 0 && numbersWithin(na, nb) && numbersWithin(nb, na));
+      // Mem0-style deterministic write-time consolidation: ultra-high cosine with identical polarity, kind, status and numbers merges without burning a judge call
+      if (
+        opts.stateRules !== false &&
+        Math.max(pair.similarity, pair.cosine) >= 0.96 &&
+        statementBigramJaccard(a.statement, b.statement) >= 0.65 &&
+        a.kind === b.kind &&
+        a.status === b.status &&
+        negatedIn(a) === negatedIn(b) &&
+        numbersMatch
+      ) {
+        outcomes.push({ pair, verdict: { relation: 'same', keep: null, confidence: 0.98, reason: '语义极高相似且数值/否定一致', model: 'rule' } });
+        stats.identical++;
+        continue;
+      }
       // the judge's: kept only while there is a judge to show it to
       if (!judging) continue;
       if (!again.has(pair.id)) forJudge++;
-      const na = numbersIn(a);
-      const nb = numbersIn(b);
       if (na.length > 0 && nb.length > 0 && !numbersWithin(na, nb) && !numbersWithin(nb, na)) pair.guards.push('数字不一致');
       if (negatedIn(a) !== negatedIn(b)) pair.guards.push('否定不一致');
       if ((a.status === 'fact' && b.status === 'disputed') || (a.status === 'disputed' && b.status === 'fact')) pair.guards.push('状态冲突');

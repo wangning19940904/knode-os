@@ -3,6 +3,7 @@ import { Store } from '../store/db.js';
 import { EvidenceAtRow, foldClaimEvidence, groupBy, toDateString, toIso } from '../store/temporal.js';
 import { CLAIM_STATE_VERSION, isTextKey, sameValue, seriesObject, settleSeriesObjects, statementObject, subjectSpellingsOf, unifyAttributeKeys } from './claim-state.js';
 import { packSubjectBatches } from './subject-batches.js';
+import { alikeWording, wordingOf } from './wording.js';
 
 /**
  * Claim state in the store (docs/design/29): the lazy backfill that reads
@@ -297,7 +298,76 @@ export async function supersedeByAttribute(store: Store, opts: { claimsPerBatch?
     }
     changed += ids.length;
   }
+  changed += await supersedeSemanticUpdates(store, { subjects: opts.subjects });
   return changed;
+}
+
+/**
+ * Zep/Graphiti-inspired bi-temporal supersession for attribute-less facts:
+ * within the same (canonical subject, type, object) group of live dated facts,
+ * when a strictly newer statement expresses an update of an older statement
+ * (high predicate/stem overlap via `alikeWording`), mark the older claim
+ * `superseded_by` the newer one so stale facts stop competing with current state.
+ */
+export async function supersedeSemanticUpdates(store: Store, opts: { subjects?: string[] } = {}): Promise<number> {
+  const filter = opts.subjects?.length ? ` AND c.subject_id = ANY($1::text[])` : '';
+  const rows = await store.query<{
+    id: string;
+    subject: string;
+    type: string;
+    object_id: string | null;
+    statement: string;
+    eff: string | Date;
+    valid_to: string | Date | null;
+    superseded_by: string | null;
+    tx_from: string | Date;
+  }>(
+    `SELECT c.id, COALESCE(se.canonical_id, c.subject_id) AS subject, c.type, c.object_id, c.statement,
+            COALESCE(c.effective_at, c.event_at, c.valid_from) AS eff, c.valid_to, c.superseded_by, c.tx_from
+     FROM claims c JOIN entities se ON se.id = c.subject_id
+     WHERE c.tx_to IS NULL AND c.canonical_id IS NULL AND c.attribute IS NULL
+       AND c.status = 'fact' AND c.kind = 'fact'
+       AND COALESCE(c.effective_at, c.event_at, c.valid_from) IS NOT NULL${filter}
+     ORDER BY subject, c.type, c.object_id, eff ASC, c.tx_from ASC, c.id ASC
+     LIMIT 20000`,
+    opts.subjects?.length ? [opts.subjects] : [],
+  );
+  if (rows.length < 2) return 0;
+
+  const ids: string[] = [];
+  const marks: string[] = [];
+  const dayOf = (v: string | Date | null) => toDateString(v) ?? '';
+
+  for (const group of groupBy(rows, (r) => `${r.subject}\u0000${r.type}\u0000${r.object_id ?? ''}`).values()) {
+    if (group.length < 2) continue;
+    const wordings = group.map((r) => wordingOf(r.statement));
+    for (let i = 0; i < group.length - 1; i++) {
+      const older = group[i];
+      if (older.superseded_by) continue;
+      const olderDay = dayOf(older.eff);
+      if (!olderDay) continue;
+      const validTo = dayOf(older.valid_to);
+      const cutoff = validTo && validTo > olderDay ? validTo : olderDay;
+      for (let j = i + 1; j < group.length; j++) {
+        const newer = group[j];
+        const newerDay = dayOf(newer.eff);
+        if (!newerDay || newerDay <= cutoff) continue;
+        if (older.statement === newer.statement) continue;
+        if (alikeWording(wordings[i], wordings[j]) !== null) {
+          ids.push(older.id);
+          marks.push(newer.id);
+          break;
+        }
+      }
+    }
+  }
+  for (let i = 0; i < ids.length; i += 5000) {
+    await store.query(
+      `UPDATE claims c SET superseded_by = x.s FROM unnest($1::text[], $2::text[]) AS x(id, s) WHERE c.id = x.id`,
+      [ids.slice(i, i + 5000), marks.slice(i, i + 5000)],
+    );
+  }
+  return ids.length;
 }
 
 /**
