@@ -426,6 +426,8 @@ export class ServeQueue implements EvalQueue {
 
   /** A folder packed once: its id by what its files were (`folderStamp`). */
   private readonly packed = new Map<string, { stamp: string; sha256: string; bytes: number }>();
+  /** Same archive id keyed by `folderStamp` so identical hardlinked temp copies skip re-hashing. */
+  private readonly packedByStamp = new Map<string, { sha256: string; bytes: number }>();
   /**
    * When `serve` last confirmed holding an archive, by its id and not by its
    * folder: the knode arms give every question a fresh copy of the same
@@ -463,8 +465,14 @@ export class ServeQueue implements EvalQueue {
     let held = this.packed.get(dir);
     let folder: ReturnType<typeof packFolder> | null = null;
     if (held?.stamp !== stamp) {
-      folder = packFolder(dir);
-      held = { stamp, sha256: folder.sha256, bytes: folder.bytes };
+      const byStamp = this.packedByStamp.get(stamp);
+      if (byStamp) {
+        held = { stamp, sha256: byStamp.sha256, bytes: byStamp.bytes };
+      } else {
+        folder = packFolder(dir);
+        held = { stamp, sha256: folder.sha256, bytes: folder.bytes };
+        this.packedByStamp.set(stamp, { sha256: folder.sha256, bytes: folder.bytes });
+      }
       this.packed.set(dir, held);
     }
     const at = { sha256: held.sha256, bytes: held.bytes };

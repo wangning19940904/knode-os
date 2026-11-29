@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isolatedCopy, runAgent } from '../agent.js';
+import { isolatedCopy, linkTreeSync, runAgent } from '../agent.js';
 import { listFiles } from '../pack.js';
 import { citationsIn } from '../prompts.js';
 import type { KnowledgeUnit } from '../types.js';
@@ -223,17 +223,51 @@ export const WIKI_FIRST_HAS = (wiki: string, raw: string, index: string) => `The
 
 export const WIKI_SOURCES_BRIEF = (wiki: string, raw: string) => AGENT_BRIEF(WIKI_SOURCES_HAS(wiki, raw));
 
+interface SharedSnapshot {
+  dir: string;
+  refs: number;
+  cleanup: () => void;
+}
+
+/**
+ * Concurrent read-only agent sessions on the same `(wiki, sources)` pair share one
+ * hardlinked staging directory so 30 parallel tasks do not block the event loop copying
+ * and hashing thousands of files 30 times. When the last holder releases, the snapshot is
+ * removed so subsequent update batches always materialize fresh contents.
+ */
+const sharedWikiSnapshots = new Map<string, SharedSnapshot>();
+
 /**
  * A wiki and the sources side by side in a fresh directory with nothing else
  * beside it: `<root>/kb/<wikiAs>` and `<root>/kb/<rawAs>`, as the wiki's own
  * links expect them.
  */
 export function wikiWithSources(wiki: string, sources: string, wikiAs: string, rawAs: string): { dir: string; cleanup: () => void } {
-  const { root, cleanup } = evalTempDir('ro');
-  const dir = path.join(root, 'kb');
-  fs.cpSync(wiki, path.join(dir, wikiAs), { recursive: true });
-  fs.cpSync(sources, path.join(dir, rawAs), { recursive: true });
-  return { dir, cleanup };
+  const key = `${path.resolve(wiki)}\0${path.resolve(sources)}\0${wikiAs}\0${rawAs}`;
+  let snap = sharedWikiSnapshots.get(key);
+  if (!snap || !fs.existsSync(snap.dir)) {
+    const { root, cleanup } = evalTempDir('ro');
+    const dir = path.join(root, 'kb');
+    linkTreeSync(wiki, path.join(dir, wikiAs));
+    linkTreeSync(sources, path.join(dir, rawAs));
+    snap = { dir, refs: 0, cleanup };
+    sharedWikiSnapshots.set(key, snap);
+  }
+  snap.refs += 1;
+  const current = snap;
+  let released = false;
+  return {
+    dir: current.dir,
+    cleanup() {
+      if (released) return;
+      released = true;
+      current.refs -= 1;
+      if (current.refs <= 0) {
+        if (sharedWikiSnapshots.get(key) === current) sharedWikiSnapshots.delete(key);
+        current.cleanup();
+      }
+    },
+  };
 }
 
 /**

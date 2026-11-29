@@ -23,10 +23,11 @@ import type { Citation, KnowledgeUnit, PageCitation, Task } from '../types.js';
 import { AGENT_BRIEF, agentMaxSteps, armBrief } from './agents.js';
 import { catalogGuide } from '../../mcp/catalog-guide.js';
 import { questionKindGuide } from '../../mcp/question-kinds.js';
+import { buildPreflightMap, formatPreflightMap } from '../../pack/preflight.js';
 import { WIKI_FIRST_HAS, WIKI_SOURCES_HAS, wikiWithSources } from './llm-wiki.js';
-import { recordAgent, shimClient, SystemEnv, SystemUnderTest } from './types.js';
+import { recordAgent, shimClient, SystemEnv, SystemUnderTest, taggedEmbedder } from './types.js';
 import { evalTempDir } from '../tmp.js';
-import { startToolHost, ToolHost } from '../toolhost.js';
+import { readEvalMcpTag, startToolHost, taggedMcpUrl, ToolHost } from '../toolhost.js';
 import { cloneSchema, describeDatabase, dropEvalWorkspace, evalDatabase, markSchema, storableDatabase } from '../database.js';
 import { assertNoLeak } from '../leak.js';
 import { claimWriter, EvalRootPlacement, EvaluationInfo, newEvalManifest, placeEvalWorkspace, readEvalManifest, readWorkspacePointer, releaseWriter, updateEvaluation, writeEvalManifest, writeWorkspacePointer } from '../root.js';
@@ -88,7 +89,7 @@ const states = new Map<string, KnodeState>();
  * 49.6k weighted tokens a question on the reports pack against grep's 3.7 and
  * 30.5k (docs/design/30).
  */
-export const KNODE_AGENT_TOOLS = ['knode_resolve', 'knode_survey', 'knode_search', 'knode_graph_search', 'knode_read', 'knode_ls', 'knode_grep', 'knode_claims', 'knode_query'];
+export const KNODE_AGENT_TOOLS = ['knode_resolve', 'knode_survey', 'knode_search', 'knode_graph_search', 'knode_read', 'knode_ls', 'knode_grep', 'knode_claims', 'knode_query', 'knode_table'];
 
 /**
  * The knode agent's brief: the grep baseline's (same opening, same budget)
@@ -100,9 +101,9 @@ export const KNODE_AGENT_TOOLS = ['knode_resolve', 'knode_survey', 'knode_search
 export function knodeAgentBrief(): string {
   return `You are answering a question about a document collection. The documents are not in the current directory: they are in a knowledge base you reach through the knode MCP tools (source documents under raw/docs/, generated pages under wiki/). Work read-only. You have a budget of about 20 tool calls; answer before you run out — most questions need 2 to 5. Do not use the network.
 
-${questionKindGuide()}
+${questionKindGuide({ grep: 'knode_grep with context=3', read: 'knode_read with paths=[…] (several documents in one call, never one per call)', tableFacts: true })}
 
-${catalogGuide()}`;
+${catalogGuide({ tableFacts: true })}`;
 }
 
 const STAGES = ['extract', 'summary', 'kb-judge', 'document', 'translate'] as const;
@@ -206,6 +207,7 @@ export function evalWorkspaceConfig(env: Pick<SystemEnv, 'shim' | 'pack'> & Part
       summaryLlm: route('summary'),
       judgeLlm: route('kb-judge'),
       translateLlm: route('translate'),
+      tableFacts: { ...base.extraction.tableFacts, enabled: true, llmTables: false },
       workers: [],
       // a benchmark build may use more of the shim's slots than the product default (3 calls, 8 documents a pass),
       // and the remote workers' beside them
@@ -213,7 +215,7 @@ export function evalWorkspaceConfig(env: Pick<SystemEnv, 'shim' | 'pack'> & Part
     },
     // the reviews inside a build call the Judge route themselves, one call at a time by default; a build's
     // calls go through the shim (and to the workers), so they go out as wide as its extraction does
-    review: { ...base.review, directConcurrency: pass.concurrency },
+    review: { ...base.review, llmJudge: 'off', directConcurrency: pass.concurrency },
   } as KnodeConfig;
 }
 
@@ -248,11 +250,20 @@ function open(s: KnodeState): Promise<AppContext> {
  * host of its own, so a session can call only the tools its arm has, here and
  * on a worker (serve's route passes a session's own tools only).
  */
-function toolHost(s: KnodeState, tools: string[]): Promise<ToolHost> {
+function toolHost(s: KnodeState, tools: string[], env: Pick<SystemEnv, 'shim'>): Promise<ToolHost> {
   const key = [...tools].sort().join(',');
   const had = s.hosts.get(key);
   if (had) return had;
-  const starting = startToolHost(() => open(s), tools);
+  const starting = startToolHost(async (req) => {
+    const base = await open(s);
+    const tag = readEvalMcpTag(req);
+    if (!tag) return base;
+    return {
+      ...base,
+      llm: shimClient(env, { system: tag.system, stage: 'mcp-ask', task: tag.task }),
+      ...(env.shim.embedder ? { embedder: taggedEmbedder(env, { system: tag.system, stage: 'mcp-embed', task: tag.task }) } : {}),
+    };
+  }, tools);
   s.hosts.set(key, starting);
   starting.catch(() => {
     if (s.hosts.get(key) === starting) s.hosts.delete(key);
@@ -865,7 +876,7 @@ export function agentKnode(): SystemUnderTest {
   return knodeSystem('agent-knode', 'Codex agent with knode MCP retrieval tools', 'agent', true, {
     async answer(task, prompt, env) {
       const s = stateFor(env);
-      const host = await toolHost(s, KNODE_AGENT_TOOLS);
+      const host = await toolHost(s, KNODE_AGENT_TOOLS, env);
       await env.quota.wait();
       const tmp = evalTempDir('mcp');
       const empty = tmp.root;
@@ -877,7 +888,7 @@ export function agentKnode(): SystemUnderTest {
           effort: env.models.answerEffort,
           maxSteps: agentMaxSteps(),
           prompt: `${knodeAgentBrief()}\n\n${prompt}`,
-          mcp: { name: 'knode', url: host.url, token: host.secret, enabledTools: KNODE_AGENT_TOOLS },
+          mcp: { name: 'knode', url: taggedMcpUrl(host.url, 'agent-knode', task.id), token: host.secret, enabledTools: KNODE_AGENT_TOOLS },
         });
         recordAgent(env.meter, { system: 'agent-knode', stage: 'agent', task: task.id }, env.models.model, r);
         const docs = new Set(env.staged.docs.map((d) => d.path));
@@ -981,7 +992,8 @@ function wikiAndSourcesArm(id: string, label: string, has: string): SystemUnderT
  * `knode_grep`, `knode_read` or `knode_ls`: the shell does that, so every
  * knode call an arm-D answer makes is a use of something grep cannot do.
  */
-export const KNODE_FULL_TOOLS = ['knode_search', 'knode_graph_search', 'knode_claims', 'knode_query', 'knode_resolve', 'knode_survey'];
+export const KNODE_FULL_TOOLS = ['knode_search', 'knode_graph_search', 'knode_claims', 'knode_query', 'knode_resolve', 'knode_survey', 'knode_table'];
+export const KNODE_DELEGATE_TOOLS = [...KNODE_FULL_TOOLS, 'knode_ask'];
 
 /** Arm D's sentence of the shared brief: arm C's folder, and knode's retrieval tools beside it. */
 /** Arm C's sentence: the knode wiki and the sources beside it, where its pages' links point. */
@@ -995,50 +1007,77 @@ export const KNODE_WIKI_SOURCES_HAS = WIKI_SOURCES_HAS('wiki/, generated pages; 
 /** `agent-knode-wiki-first`'s sentence: arm C's folder, named the same way, with leave to answer from the pages. */
 export const KNODE_WIKI_FIRST_HAS = WIKI_FIRST_HAS('wiki/, generated pages; wiki/sources/ holds one summary per document', 'raw/docs/', 'wiki/index.md');
 
-export const AGENT_KNODE_FULL_HAS = `${KNODE_WIKI_SOURCES_HAS} You also have knode's retrieval tools (on the MCP server knode) over an index built from the same documents: ${KNODE_FULL_TOOLS.join(', ')}. Their results name documents as raw/docs/<path> and pages as wiki/<page>, the paths of the current directory. A tool call counts against the budget as a command does.`;
+export const PREFLIGHT_HAS = 'A zero-LLM Preflight Knowledge Map (matched entities/aliases, 1-hop graph relations, candidate directories, top ranked files, matched table facts, and key claims) is pre-injected before the question.';
+
+export const PREFLIGHT_GUIDE = 'Preflight map: start directly from the injected entities, candidate directories, files, table facts, and claims instead of blind ls/rg discovery. Use `cat`/`sed` or targeted `rg` on the listed files/directories to verify exact wording; for counts, exhaustive lists, timelines, or absence checks, still verify across the full directory with `rg` or `knode_claims`/`knode_query`.';
+
+export const AGENT_KNODE_FULL_HAS = `${KNODE_WIKI_FIRST_HAS} You also have knode's retrieval tools (on the MCP server knode) over an index built from the same documents: ${KNODE_FULL_TOOLS.join(', ')}. Their results name documents as raw/docs/<path> and pages as wiki/<page>, the paths of the current directory. A tool call counts against the budget as a command does. ${PREFLIGHT_HAS}`;
 
 /**
  * Arm D's tool guide: which tool answers which kind of question
  * (`questionKindGuide`), with grep and reading done in the shell, and the
  * catalog's schema for knode_query.
  */
-export function knodeFullGuide(): string {
+export function knodeFullGuide(includePreflight = true): string {
   // the catalog guide points to knode_datasources for the full list of views: arm D has no such tool, and a brief
   // naming tools an agent was not given sends it searching for them
-  const catalog = catalogGuide().replace(/; knode_datasources lists every view/, '');
-  return `${questionKindGuide({ grep: 'rg in the shell (rg -n -C3 "<string>" raw/docs wiki)', read: 'the shell (sed -n, head or cat; several files in one command)' })}
+  const catalog = catalogGuide({ tableFacts: true }).replace(/; knode_datasources lists every view/, '');
+  const base = `${questionKindGuide({ grep: 'rg in the shell (rg -n -C3 "<string>" raw/docs wiki)', read: 'the shell (sed -n, head or cat; several files in one command)', tableFacts: true })}
 
 ${catalog}`;
+  return includePreflight ? `${base}\n\n${PREFLIGHT_GUIDE}` : base;
 }
 
 /** What a variant of arm D changes (src/eval/systems/learning.ts): its id and build, a sentence more in its brief, a step after each answer. */
 export interface ArmDVariant {
   id: string;
   label: string;
-  group: string;
+  group?: string;
   has?: string;
+  tools?: string[];
+  guideExtra?: string;
+  preflight?: boolean;
   after?: (ctx: AppContext, task: Task, answer: { text: string }, env: SystemEnv) => Promise<void>;
 }
 
 export function agentKnodeFull(variant?: ArmDVariant): SystemUnderTest {
   const id = variant?.id ?? 'agent-knode-full';
+  const enabledTools = variant?.tools ?? KNODE_FULL_TOOLS;
+  const preflight = variant?.preflight ?? true;
+  const baseHas = preflight ? AGENT_KNODE_FULL_HAS : AGENT_KNODE_FULL_HAS.replace(` ${PREFLIGHT_HAS}`, '');
+  const baseGuide = knodeFullGuide(preflight);
+  const guide = variant?.guideExtra ? `${baseGuide}\n\n${variant.guideExtra}` : baseGuide;
   return knodeSystem(id, variant?.label ?? 'Codex agent reading the knode wiki and the sources, with knode retrieval tools', 'agent', true, {
-    ...(variant ? { group: variant.group } : {}),
+    ...(variant?.group ? { group: variant.group } : {}),
     async answer(task, prompt, env) {
       const s = stateFor(env);
-      const host = await toolHost(s, KNODE_FULL_TOOLS);
+      const host = await toolHost(s, enabledTools, env);
       await env.quota.wait();
+      let preflightBlock = '';
+      if (preflight) {
+        const baseCtx = await open(s);
+        const preflightCtx = env.shim.embedder
+          ? { ...baseCtx, embedder: taggedEmbedder(env, { system: id, stage: 'preflight-embed', task: task.id }) }
+          : baseCtx;
+        const map = await buildPreflightMap(preflightCtx, task.question);
+        preflightBlock = formatPreflightMap(map);
+      }
       // arm C's folder: the pages and the sources where their links point
       const copy = wikiWithSources(path.join(s.ws, 'wiki'), env.staged.dir, 'wiki', 'raw/docs');
       try {
+        const fullPrompt = [
+          armBrief(variant?.has ? `${baseHas} ${variant.has}` : baseHas, guide),
+          ...(preflightBlock ? [preflightBlock] : []),
+          prompt,
+        ].join('\n\n');
         const r = await runAgent({
           cwd: copy.dir,
           sandbox: 'read-only',
           model: env.models.model,
           effort: env.models.answerEffort,
           maxSteps: agentMaxSteps(),
-          prompt: `${armBrief(variant?.has ? `${AGENT_KNODE_FULL_HAS} ${variant.has}` : AGENT_KNODE_FULL_HAS, knodeFullGuide())}\n\n${prompt}`,
-          mcp: { name: 'knode', url: host.url, token: host.secret, enabledTools: KNODE_FULL_TOOLS },
+          prompt: fullPrompt,
+          mcp: { name: 'knode', url: taggedMcpUrl(host.url, id, task.id), token: host.secret, enabledTools },
         });
         recordAgent(env.meter, { system: id, stage: 'agent', task: task.id }, env.models.model, r);
         if (variant?.after && !r.error) await variant.after(await open(s), task, { text: r.text }, env);
@@ -1060,6 +1099,27 @@ export function agentKnodeFull(variant?: ArmDVariant): SystemUnderTest {
         copy.cleanup();
       }
     },
+  });
+}
+
+/** Arm D plus knode_ask: lets the agent delegate multi-document synthesis/aggregation to knode_ask and verify key lines in the sources. */
+export function agentKnodeDelegate(): SystemUnderTest {
+  return agentKnodeFull({
+    id: 'agent-knode-delegate',
+    label: 'Codex agent with knode wiki, retrieval tools, and knode_ask delegation',
+    tools: KNODE_DELEGATE_TOOLS,
+    preflight: false,
+    has: 'You also have `knode_ask`, which runs knode\'s full routed retrieval and synthesis pipeline (enumerated claims, relation walks, structured table facts, and cited passages) in one call.',
+    guideExtra: 'Delegation: for multi-document synthesis, timelines, cross-company aggregations, or questions with many sub-parts, call knode_ask(question) first to obtain a cited draft and evidence list, then verify critical numbers or gaps directly in raw/docs/ with the shell or knode_table.',
+  });
+}
+
+/** Compatibility alias for arm D with zero-LLM preflight knowledge map injection (now default on agent-knode-full). */
+export function agentKnodePreflight(): SystemUnderTest {
+  return agentKnodeFull({
+    id: 'agent-knode-preflight',
+    label: 'Codex agent with preflight knode knowledge map, wiki, and retrieval tools',
+    preflight: true,
   });
 }
 

@@ -565,9 +565,33 @@ async function runAgentOnce(opts: AgentRunOptions, api?: { baseUrl: string; apiK
 }
 
 /** A copy of `src` in a fresh temp directory with nothing beside it, for an agent to read. */
+/**
+ * Materialize a read-only copy of `src` at `dest` using hard links (zero byte copy,
+ * preserving inode mtimes for folder-stamp archive caching), falling back to copying
+ * when linking across devices or unsupported filesystems.
+ */
+export function linkTreeSync(src: string, dest: string): void {
+  fs.mkdirSync(dest, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const from = path.join(src, entry.name);
+    const to = path.join(dest, entry.name);
+    if (entry.isDirectory()) {
+      linkTreeSync(from, to);
+    } else if (entry.isFile()) {
+      try {
+        fs.linkSync(from, to);
+      } catch {
+        fs.copyFileSync(from, to);
+      }
+    } else {
+      fs.cpSync(from, to, { recursive: true });
+    }
+  }
+}
+
 export function isolatedCopy(src: string, name = 'kb'): { dir: string; cleanup: () => void } {
   const { root, cleanup } = evalTempDir('ro');
   const dir = path.join(root, name);
-  fs.cpSync(src, dir, { recursive: true });
+  linkTreeSync(src, dir);
   return { dir, cleanup };
 }

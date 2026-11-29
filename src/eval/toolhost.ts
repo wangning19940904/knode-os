@@ -41,11 +41,44 @@ export interface ToolHost {
 /** The env var a local session's Codex reads the host's token from (the remote worker uses the same name). */
 export const AGENT_MCP_TOKEN_ENV = 'KNODE_EVAL_MCP_TOKEN';
 
-export async function startToolHost(context: () => Promise<AppContext>, tools: string[]): Promise<ToolHost> {
+export interface EvalMcpTag {
+  system: string;
+  task: string;
+}
+
+/**
+ * Append a base64url path segment carrying `{ system, task }` so the tool host can attribute
+ * MCP-triggered LLM and embedding calls back to the calling agent task without query strings
+ * (remote eval-session validation only permits `[A-Za-z0-9/_-]` in the loopback URL path).
+ */
+export function taggedMcpUrl(baseUrl: string, system: string, task: string): string {
+  const encoded = Buffer.from(JSON.stringify({ system, task }), 'utf8').toString('base64url');
+  return `${baseUrl.replace(/\/+$/, '')}/${encoded}`;
+}
+
+/** Decode `{ system, task }` from a request hitting `/mcp/<encoded>`, or null for plain `/mcp`. */
+export function readEvalMcpTag(req: Request): EvalMcpTag | null {
+  const pathname = new URL(req.url).pathname;
+  const match = /^\/mcp\/([A-Za-z0-9_-]+)$/.exec(pathname);
+  if (!match) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(match[1], 'base64url').toString('utf8')) as Partial<EvalMcpTag>;
+    if (typeof parsed.system === 'string' && parsed.system && typeof parsed.task === 'string' && parsed.task) {
+      return { system: parsed.system, task: parsed.task };
+    }
+  } catch {
+    // ignore malformed tag
+  }
+  return null;
+}
+
+export async function startToolHost(context: (req: Request) => Promise<AppContext>, tools: string[]): Promise<ToolHost> {
   if (!tools.length) throw new Error('a tool host serves named tools only');
   const secret = crypto.randomBytes(24).toString('base64url');
   const app = new Hono();
-  mountMcp(app, { path: '/mcp', token: secret, context, tools: { caller: 'agent', only: new Set(tools), track: false } });
+  const mcpOpts = { token: secret, context, tools: { caller: 'agent' as const, only: new Set(tools), track: false } };
+  mountMcp(app, { path: '/mcp', ...mcpOpts });
+  mountMcp(app, { path: '/mcp/:tag', ...mcpOpts });
   return listen(app, secret, tools);
 }
 

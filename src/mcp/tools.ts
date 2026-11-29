@@ -1028,7 +1028,7 @@ export function registerKnodeTools(target: McpServer, ctx: AppContext, opts: Kno
           contains: z.boolean().optional().describe('false: match a metric by key or exact label only (default true: also labels containing it, where nothing matches exactly)'),
         },
       },
-      async ({ metrics, subjects, periods, paths, contains }) => json(await tableMatrix(ctx.store, { metrics, subjects, periods, paths, contains })),
+      async ({ metrics, subjects, periods, paths, contains }) => json(await tableMatrix(ctx.store, { metrics, subjects, periods, paths, contains }, { embedder: ctx.embedder })),
     );
   }
 

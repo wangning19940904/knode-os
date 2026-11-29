@@ -254,6 +254,47 @@ function judgeChangeLines(meta: ReportData['run']): string[] {
   ];
 }
 
+const MODEL_FAMILY_PATTERNS: [string, RegExp][] = [
+  ['openai', /(^|[^a-z])(gpt|o[134]|codex)([^a-z]|$)/i],
+  ['anthropic', /claude/i],
+  ['google', /gemini/i],
+  ['qwen', /qwen/i],
+  ['deepseek', /deepseek/i],
+  ['meta', /llama/i],
+  ['mistral', /mistral|mixtral/i],
+  ['zhipu', /(^|[^a-z])glm([^a-z]|$)/i],
+  ['moonshot', /kimi|moonshot/i],
+  ['bytedance', /doubao|seed/i],
+];
+
+function inferModelFamily(label: string): string | null {
+  const cleaned = label.trim().toLowerCase();
+  if (!cleaned) return null;
+  for (const [family, pattern] of MODEL_FAMILY_PATTERNS) {
+    if (pattern.test(cleaned)) return family;
+  }
+  return null;
+}
+
+/** Flags potential self-judge preference bias when answering and judge models share the same family. */
+export function sameFamilyJudgeWarning(meta: ReportData['run']): string | null {
+  if (!meta) return null;
+  const answerLabel = meta.model?.label?.trim() ?? '';
+  const judgeLabel = (meta.judge?.served?.trim() || meta.judge?.label?.trim()) ?? '';
+  if (!answerLabel || !judgeLabel) return null;
+  const answerFamily = inferModelFamily(answerLabel);
+  const judgeFamily = inferModelFamily(judgeLabel);
+  if (answerFamily && judgeFamily && answerFamily === judgeFamily) {
+    return `- Warning: answering model (${answerLabel}) and judge (${judgeLabel}) share the same model family (${answerFamily}) — self-judge preference bias may affect scores; verify headline conclusions with a cross-family judge.`;
+  }
+  const normAnswer = answerLabel.toLowerCase();
+  const normJudge = judgeLabel.toLowerCase();
+  if (normAnswer === normJudge && !/^(scripted|mock|test|fake)/.test(normAnswer)) {
+    return `- Warning: answering model (${answerLabel}) and judge (${judgeLabel}) are identical — self-judge preference bias may affect scores; verify headline conclusions with a cross-family judge.`;
+  }
+  return null;
+}
+
 /** The run's judge audit: agreement per kind, and each disagreement with the answer it was about. */
 export function judgeAuditOf(store: RunStore): JudgeAuditSummary | undefined {
   const recs = store.allJudgeAudits();
@@ -1400,6 +1441,8 @@ export function renderReport(d: ReportData): string {
     const served = meta.judge.served ? `, answering as ${meta.judge.served}` : '';
     const unnamed = meta.judge.unnamed ? ` (${meta.judge.unnamed} judge replies named no model)` : '';
     lines.push(`- Model: ${meta.model.label} (build effort ${meta.model.buildEffort}, answer effort ${meta.model.answerEffort}); judge: ${meta.judge.label}${served}${unnamed}; embedder: ${meta.embedding}`);
+    const selfJudgeWarn = sameFamilyJudgeWarning(meta);
+    if (selfJudgeWarn) lines.push(selfJudgeWarn);
     // knode's index backend (docs/design/31 D1): runs on PGlite and on PostgreSQL are compared, not pooled
     lines.push(`- knode index: ${meta.database?.at ?? 'pglite'}${meta.database?.poolSize ? ` (pool of ${meta.database.poolSize})` : ''}`);
     lines.push(`- Packs: ${d.packs.join(', ')}; systems: ${d.systems.join(', ')}; corpus fraction ${meta.fraction}, seed ${meta.seed}; git ${meta.gitSha?.slice(0, 10) ?? '?'}`);

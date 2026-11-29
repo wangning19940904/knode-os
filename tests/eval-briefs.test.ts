@@ -20,8 +20,8 @@ const HAS = {
   'agent-rag': 'The current directory holds the source documents. You also have one tool, `search` (on the MCP server knode): search(query, k) returns the k passages of the documents that best match the query by words and by meaning, each with its document\'s path, the passage (about 1,200 characters) and a score. A search call counts against the budget as a command does.',
   // C: A, plus the knode wiki (the sources moved to where the pages' links point)
   'agent-knode-wiki-sources': 'The current directory holds a wiki compiled from the documents (wiki/, generated pages; wiki/sources/ holds one summary per document; start from wiki/index.md) and the source documents themselves (raw/docs/). Use the wiki to find your way — which sources bear on the question and how they connect — and open the sources to check details or find what the wiki leaves out. Cite source documents by their paths under raw/docs/.',
-  // D: C, plus knode's retrieval tools
-  'agent-knode-full': 'The current directory holds a wiki compiled from the documents (wiki/, generated pages; wiki/sources/ holds one summary per document; start from wiki/index.md) and the source documents themselves (raw/docs/). Use the wiki to find your way — which sources bear on the question and how they connect — and open the sources to check details or find what the wiki leaves out. Cite source documents by their paths under raw/docs/. You also have knode\'s retrieval tools (on the MCP server knode) over an index built from the same documents: knode_search, knode_graph_search, knode_claims, knode_query, knode_resolve, knode_survey. Their results name documents as raw/docs/<path> and pages as wiki/<page>, the paths of the current directory. A tool call counts against the budget as a command does.',
+  // D: wiki-first folder (no forced wiki/index.md detour), plus knode's retrieval tools including knode_table
+  'agent-knode-full': 'The current directory holds a wiki compiled from the documents (wiki/, generated pages; wiki/sources/ holds one summary per document; wiki/index.md lists every page) and the source documents themselves (raw/docs/). Where a page states a fact and the document it comes from, you may answer from the page and cite the page by its path; open the sources for what the pages leave out. Cite source documents by their paths under raw/docs/. You also have knode\'s retrieval tools (on the MCP server knode) over an index built from the same documents: knode_search, knode_graph_search, knode_claims, knode_query, knode_resolve, knode_survey, knode_table. Their results name documents as raw/docs/<path> and pages as wiki/<page>, the paths of the current directory. A tool call counts against the budget as a command does. A zero-LLM Preflight Knowledge Map (matched entities/aliases, 1-hop graph relations, candidate directories, top ranked files, matched table facts, and key claims) is pre-injected before the question.',
 } as const;
 
 /** The arms that change one thing of a ladder arm (docs/design/38 §5.2), beside the arm each changes. */
@@ -46,9 +46,10 @@ describe('the ladder\'s briefs', () => {
   });
 
   it('each add one thing to the arm below', () => {
-    // B and C start from A's sentence (C names the sources' new place), D from C's
+    // B and C start from A's sentence (C names the sources' new place), D from wiki-first (no forced index.md tax)
     expect(HAS['agent-rag'].startsWith(HAS['agent-grep'])).toBe(true);
-    expect(HAS['agent-knode-full'].startsWith(HAS['agent-knode-wiki-sources'])).toBe(true);
+    expect(HAS['agent-knode-full'].startsWith(VARIANT_HAS['agent-knode-wiki-first'])).toBe(true);
+    expect(HAS['agent-knode-full']).not.toContain('start from wiki/index.md');
     expect(briefs['agent-grep'].guide).toBeUndefined();
     expect(briefs['agent-rag'].guide).toBeUndefined();
     expect(briefs['agent-knode-wiki-sources'].guide).toBeUndefined();
@@ -81,6 +82,9 @@ describe('the ladder\'s briefs', () => {
     expect(guide).toContain('Reading: the shell (sed -n, head or cat; several files in one command)');
     // the catalog's schema, for knode_query
     expect(guide).toContain('v_claims(');
+    expect(guide).toContain('v_table_facts(');
+    expect(guide).toContain('knode_table');
+    expect(guide).toContain('Preflight map:');
     // never a tool arm D does not have
     for (const missing of ['knode_grep', 'knode_read', 'knode_ls']) expect(briefs['agent-knode-full'].text, missing).not.toContain(missing);
     const named = new Set([...briefs['agent-knode-full'].text.matchAll(/knode_[a-z_]+/g)].map((m) => m[0]));

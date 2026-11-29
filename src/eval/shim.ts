@@ -343,7 +343,7 @@ export interface Shim {
 /** How long the shim keeps an idle connection open: past any client's own idle timeout (undici's is 4 s, or the hint less 2 s). */
 export const KEEP_ALIVE_MS = 120_000;
 
-const ANSWER_STAGES = new Set(['answer', 'agent', 'query', 'emergence']);
+const ANSWER_STAGES = new Set(['answer', 'agent', 'query', 'emergence', 'mcp-ask']);
 
 /**
  * Worth another try: Codex spent nothing and the cause should pass. A quota

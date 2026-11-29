@@ -103,7 +103,7 @@ export interface MountMcpOptions {
    * request hits this context — or the one this function opens, once, when
    * the first request comes (an evaluation's tool host, src/eval/toolhost.ts).
    */
-  context?: AppContext | (() => Promise<AppContext>);
+  context?: AppContext | ((req: Request) => Promise<AppContext>);
   /** Single-context mode: the tool surface its requests get (default: the owner's, every tool). */
   tools?: KnodeToolOptions;
 }
@@ -146,7 +146,7 @@ export function mountMcp(app: Hono<any>, opts: MountMcpOptions): void {
     let ctx: AppContext;
     if (opts.context) {
       try {
-        ctx = typeof opts.context === 'function' ? await opts.context() : opts.context;
+        ctx = typeof opts.context === 'function' ? await opts.context(req) : opts.context;
       } catch (e) {
         return c.json({ error: `mcp: the workspace did not open: ${e instanceof Error ? e.message : String(e)}` }, 503);
       }
