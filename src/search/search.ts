@@ -1810,6 +1810,24 @@ async function graphSignal(store: Store, query: string, k: number, sides: SideSq
 export const FUSION_WEIGHTS: Record<SearchChannelName, number> = { vector: 1.0, keyword: 1.0, graph: 0.2 };
 
 /**
+ * Query-adaptive fusion weights for hybrid search: exact codes, quoted phrases
+ * and numeric-heavy queries favour lexical matching; relational, multi-hop and
+ * timeline queries lift the graph channel. Caller-supplied `opts.weights`
+ * always takes precedence.
+ */
+export function adaptiveFusionWeights(query: string): Record<SearchChannelName, number> {
+  const exactAnchor = /[A-Z]{2,}-\d+|["'“‘《][^"'”’》]{2,}["'”’》]|\b\d{4,}\b/.test(query);
+  const relational = /(?:关系|关联|演进|历史|时间线|变化|对比|比较|谁(?:修复|负责|主导|调动)|timeline|history|evolution|between\s+\S+\s+and\s+\S+|who\s+(?:fixed|owns|led|moved|built))/i.test(query);
+  if (exactAnchor && !relational) {
+    return { vector: 0.9, keyword: 1.35, graph: 0.2 };
+  }
+  if (relational) {
+    return { vector: 1.0, keyword: 1.0, graph: 0.55 };
+  }
+  return { ...FUSION_WEIGHTS };
+}
+
+/**
  * Hybrid search: reciprocal-rank fusion of vector + keyword + graph-mention
  * signals (RRF, k=60 — the same shape gbrain and most hybrid retrievers use),
  * each weighted by `FUSION_WEIGHTS`. Each channel lists its best chunks of
@@ -1878,7 +1896,7 @@ export async function searchExplained(
   ]);
 
   const RRF_K = 60;
-  const weights = { ...FUSION_WEIGHTS, ...opts.weights };
+  const weights = { ...adaptiveFusionWeights(query), ...opts.weights };
   const fused = new Map<string, SearchResult>();
   const generated = new Set<string>();
 

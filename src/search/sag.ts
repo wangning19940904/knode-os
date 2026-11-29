@@ -6,6 +6,7 @@ import { NO_FILTER, ResolvedScopeFilter, evidenceFilterSql } from '../store/reso
 import { Params, TimeInput, rowLiveAt, toIso } from '../store/temporal.js';
 import { SearchResult } from '../types.js';
 import { BridgeCandidate, lexicalBridge } from './bridge.js';
+import { personalizedPageRank } from './ppr.js';
 import { GENERATED_SHARE, SearchOptions, SearchResults, docLiveAt, entityMatchSql, generatedPlaces, markedPartial, queryTerms, search, sidesOf } from './search.js';
 
 interface EntityMentionRow {
@@ -264,8 +265,15 @@ function fuseStructuralCandidates(
   candidates: StructuralCandidate[],
   bridged: BridgeCandidate[],
   vectorRows: VectorRankRow[],
+  pprScores: ReadonlyMap<string, number> = new Map(),
 ): SearchResult[] {
   const vectorRanks = new Map(vectorRows.map((row, rank) => [row.chunk_id, { rank, raw: row.raw }]));
+  const pprRanks = new Map(
+    [...pprScores.entries()]
+      .filter(([, score]) => score > 0)
+      .sort((a, b) => b[1] - a[1])
+      .map(([chunkId, raw], rank) => [chunkId, { rank, raw }]),
+  );
   const entries = new Map<string, { result: SearchResult; structural?: { rank: number; candidate: StructuralCandidate }; bridge?: { rank: number; candidate: BridgeCandidate } }>();
   candidates
     .sort((a, b) => b.structuralScore - a.structuralScore)
@@ -284,10 +292,12 @@ function fuseStructuralCandidates(
   return [...entries.values()]
     .map(({ result, structural, bridge }) => {
       const vector = vectorRanks.get(result.chunkId);
+      const ppr = pprRanks.get(result.chunkId);
       const score =
         (structural ? 1 / (RRF_K + structural.rank + 1) : 0) +
         (bridge ? 1 / (RRF_K + bridge.rank + 1) : 0) +
-        (vector ? 1 / (RRF_K + vector.rank + 1) : 0);
+        (vector ? 1 / (RRF_K + vector.rank + 1) : 0) +
+        (ppr ? 0.8 / (RRF_K + ppr.rank + 1) : 0);
       return {
         ...result,
         score,
@@ -296,6 +306,7 @@ function fuseStructuralCandidates(
           ...(structural ? { structural: structural.candidate.structuralScore } : {}),
           ...(bridge ? { bridge: bridge.candidate.row.raw } : {}),
           ...(vector ? { vector: vector.raw } : {}),
+          ...(ppr ? { ppr: ppr.raw } : {}),
         },
         trace: {
           route: 'sag' as const,
@@ -419,6 +430,16 @@ export async function sagSearch(
   const seenChunks = new Set(seedChunkIds);
   const seenEntities = new Set<string>();
   const structural = new Map<string, StructuralCandidate>();
+  const pprMentionEdges: { entityId: string; chunkId: string; weight: number }[] = [];
+  const pprEntitySeeds = new Map<string, number>(
+    queryEntities.map((entity) => {
+      const mc = Math.min(totalChunks, Math.max(0, entity.mention_count));
+      return [entity.entity_id, Math.log((totalChunks + 1) / (mc + 1)) + 1];
+    }),
+  );
+  const pprChunkSeeds = new Map<string, number>(
+    direct.slice(0, cfg.seedChunks).map((res, idx) => [res.chunkId, 1 / (idx + 1)]),
+  );
   let frontierChunkIds = seedChunkIds;
   let frontierProvenance = new Map<string, Provenance>(
     frontierChunkIds.map((chunkId) => [chunkId, { seedChunkId: chunkId, bridges: [], hop: 0 }]),
@@ -426,6 +447,11 @@ export async function sagSearch(
 
   for (let hop = 1; hop <= cfg.maxHops && (frontierChunkIds.length > 0 || hop === 1); hop++) {
     const mentionRows = await mentionsForChunks(store, frontierChunkIds, scope);
+    for (const row of mentionRows) {
+      const mc = Math.min(totalChunks, Math.max(0, row.mention_count));
+      const idf = Math.log((totalChunks + 1) / (mc + 1)) + 1;
+      pprMentionEdges.push({ entityId: row.entity_id, chunkId: row.chunk_id, weight: idf });
+    }
     const frontierEntities = chooseFrontierEntities(
       mentionRows,
       hop === 1 ? queryEntities : [],
@@ -445,6 +471,7 @@ export async function sagSearch(
     for (const row of expandedRows) {
       const entity = entityById.get(row.entity_id);
       if (!entity) continue;
+      pprMentionEdges.push({ entityId: row.entity_id, chunkId: row.chunk_id, weight: Math.max(0.5, entity.score) });
       const parent = entity.parentChunkId ? frontierProvenance.get(entity.parentChunkId) : undefined;
       const provenance: Provenance = {
         seedChunkId: parent?.seedChunkId ?? entity.parentChunkId,
@@ -503,8 +530,28 @@ export async function sagSearch(
       )
     : { terms: [], candidates: [] };
   const pooled = [...new Set([...structuralPool.map((item) => item.result.chunkId), ...bridged.candidates.map((c) => c.row.chunk_id)])];
-  const vectorRows = await coarseVectorRank(store, queryVector, embedder.model, pooled);
-  const structuralResults = fuseStructuralCandidates(structuralPool, bridged.candidates, vectorRows);
+  const discoveredEntityIds = [...seenEntities];
+  const [vectorRows, relationRows] = await Promise.all([
+    coarseVectorRank(store, queryVector, embedder.model, pooled),
+    discoveredEntityIds.length > 1
+      ? store
+          .query<{ source_id: string; target_id: string; weight: number }>(
+            `SELECT source_id, target_id, COALESCE(weight, 1) AS weight
+             FROM relations
+             WHERE tx_to IS NULL AND source_id = ANY($1::text[]) AND target_id = ANY($1::text[])
+             LIMIT 400`,
+            [discoveredEntityIds],
+          )
+          .catch(() => [])
+      : Promise.resolve([]),
+  ]);
+  const pprScores = personalizedPageRank({
+    entitySeeds: pprEntitySeeds,
+    chunkSeeds: pprChunkSeeds,
+    mentionEdges: pprMentionEdges,
+    relationEdges: relationRows.map((rel) => ({ sourceId: rel.source_id, targetId: rel.target_id, weight: Number(rel.weight) || 1 })),
+  });
+  const structuralResults = fuseStructuralCandidates(structuralPool, bridged.candidates, vectorRows, pprScores);
   const share = opts.generatedShare ?? GENERATED_SHARE;
   const pages = new Set([...direct, ...structuralResults].filter((r) => r.generated).map((r) => r.chunkId));
   // the direct route's first result is the best candidate of all: a page there keeps a place
