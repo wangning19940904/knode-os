@@ -397,6 +397,10 @@ function pipeTables(lines: string[]): Built[] {
 function looksLikeRow(cells: string[]): boolean {
   const c = cells.length > 2 && cells[0] && cells[0] === cells[1] ? cells.slice(1) : cells;
   if (isDashRow(c)) return true;
+  const tail = c.slice(1);
+  if (tail.some((x) => /^\s*(?:19|20)\d{2}\s*$/.test(x)) && tail.every((x) => !x.trim() || /^\s*(?:19|20)\d{2}\s*$/.test(x))) {
+    return false;
+  }
   const kinds = c.slice(1).map((x) => parseCell(x).kind);
   return kinds.length > 0 && kinds.every((k) => k !== 'text') && kinds.some((k) => k === 'number' || k === 'dash');
 }

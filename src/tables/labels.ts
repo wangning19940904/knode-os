@@ -86,7 +86,9 @@ const LINE_ITEMS: readonly (readonly string[])[] = [
   ['accrued_expenses', 'accrued expenses', 'accrued liabilities', 'accrued expenses and other current liabilities', 'accounts payable and accrued expenses', 'accounts payable and accrued liabilities'],
   ['lease_liabilities', '租赁负债', 'lease liabilities', 'operating lease liabilities'],
   ['total_current_liabilities', '流动负债合计', 'total current liabilities'],
+  ['current_portion_non_current_liabilities', '一年内到期的非流动负债', 'current portion of long-term debt', 'current maturities of long-term debt', 'current portion of long term debt', 'current portion of non-current liabilities', 'long-term debt, current portion'],
   ['long_term_borrowings', '长期借款', 'long-term debt', 'long-term borrowings', 'long-term loans', 'notes payable, net of current portion'],
+  ['deferred_tax_liabilities', '递延所得税负债', 'deferred tax liabilities', 'deferred income tax liabilities'],
   ['total_non_current_liabilities', '非流动负债合计', 'total non-current liabilities', 'total noncurrent liabilities', 'total long-term liabilities'],
   ['total_liabilities', '负债合计', '总负债', 'total liabilities'],
   ['share_capital', '股本', '实收资本', '实收资本（或股本）', '实收资本或股本', 'common stock', 'share capital', 'ordinary shares'],
@@ -99,9 +101,14 @@ const LINE_ITEMS: readonly (readonly string[])[] = [
   ['minority_equity', '少数股东权益', 'noncontrolling interests', 'non-controlling interests', 'noncontrolling interest', 'non-controlling interest'],
   ['total_equity', '所有者权益合计', '股东权益合计', '所有者权益（或股东权益）合计', "total stockholders' equity", 'total equity', "total stockholders' deficit", 'total deficit'],
   ['total_liabilities_and_equity', '负债和所有者权益总计', '负债和股东权益总计', '负债及所有者权益总计', '负债和所有者权益（或股东权益）总计', "total liabilities and stockholders' equity", 'total liabilities and equity', "total liabilities and stockholders' deficit"],
-  ['operating_cash_flow', '经营活动产生的现金流量净额', 'net cash operating activities'],
-  ['investing_cash_flow', '投资活动产生的现金流量净额', 'net cash investing activities'],
-  ['financing_cash_flow', '筹资活动产生的现金流量净额', 'net cash financing activities'],
+  ['operating_cash_flow', '经营活动产生的现金流量净额', '经营现金流净额', '经营活动现金流量净额', 'net cash operating activities', 'operating cash flow', 'cash flows from operating activities', 'net cash flow from operating activities', 'net cash flows from operating activities'],
+  ['investing_cash_flow', '投资活动产生的现金流量净额', '投资活动现金流量净额', 'net cash investing activities', 'investing cash flow', 'cash flows from investing activities', 'net cash flow from investing activities', 'net cash flows from investing activities'],
+  ['financing_cash_flow', '筹资活动产生的现金流量净额', '筹资活动现金流量净额', 'net cash financing activities', 'financing cash flow', 'cash flows from financing activities', 'net cash flow from financing activities', 'net cash flows from financing activities'],
+  ['capex', '资本开支', '资本性支出', '购建固定资产、无形资产和其他长期资产支付的现金', '购建固定资产无形资产和其他长期资产支付的现金', 'capital expenditures', 'capital expenditure', 'capex', 'purchases of property and equipment', 'purchases of property, plant and equipment', 'additions to property and equipment', 'additions to property, plant and equipment', 'acquisition of property and equipment'],
+  ['free_cash_flow', '自由现金流', 'free cash flow', 'fcf'],
+  ['ebitda', '息税折旧摊销前利润', 'ebitda', 'adjusted ebitda'],
+  ['dividends_paid', '分配股利、利润或偿付利息支付的现金', 'dividends paid', 'cash dividends paid', 'payment of dividends'],
+  ['restricted_cash', '受限货币资金', '受限资金', 'restricted cash', 'restricted cash and cash equivalents'],
   ['net_change_in_cash', '现金及现金等价物净增加额', 'net increase in cash', 'net decrease in cash', 'net change in cash', 'net increase in cash and cash equivalents', 'net change in cash and cash equivalents', 'net decrease in cash and cash equivalents'],
   ['cash_end_of_period', '期末现金及现金等价物余额', 'cash and cash equivalents at end of period', 'cash and cash equivalents at end of year', 'cash - end of period', 'cash, end of period', 'cash at end of period', 'cash, end of year', 'cash at end of year', 'cash and cash equivalents, end of period', 'cash and cash equivalents, end of year', 'cash - end of year'],
   ['cash_beginning_of_period', '期初现金及现金等价物余额', 'cash and cash equivalents at beginning of period', 'cash and cash equivalents at beginning of year', 'cash - beginning of period', 'cash, beginning of period', 'cash at beginning of period', 'cash, beginning of year', 'cash and cash equivalents, beginning of period', 'cash and cash equivalents, beginning of year'],
@@ -159,8 +166,8 @@ export function cleanLabel(raw: string): string {
     .replace(/[：:]$/, '')
     .replace(/\s+/g, ' ')
     .trim();
-  // "net cash provided by / used in / (used in) provided by operating activities" → "net cash operating activities"
-  s = s.replace(/^net cash (?:(?:provided|used|generated|\(used|\(provided)\s*(?:by|in|from|for)?\)?\s*(?:\(?(?:provided|used|generated)\s*(?:by|in|from|for)?\)?\s*)?)(?:by\s+|from\s+)?(operating|investing|financing) activities.*$/, 'net cash $1 activities');
+  // "net cash [flows] provided by / used in / from operating activities" → "net cash operating activities"
+  s = s.replace(/^net cash (?:flows?\s+)?(?:(?:provided|used|generated|\(used|\(provided)\s*(?:by|in|from|for)?\)?\s*(?:\(?(?:provided|used|generated)\s*(?:by|in|from|for)?\)?\s*)?)?(?:by\s+|from\s+|in\s+)?(operating|investing|financing) activities.*$/, 'net cash $1 activities');
   s = s.replace(/^net (?:increase|decrease|change)(?:\s*(?:\/|and|or)\s*(?:increase|decrease))? in cash\b/, (m) => m.replace(/\s*(?:\/|and|or)\s*(?:increase|decrease)/, ''));
   return s;
 }

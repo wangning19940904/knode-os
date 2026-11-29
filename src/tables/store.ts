@@ -6,6 +6,7 @@ import { MAX_FILE_BYTES } from '../constants.js';
 import { loadSourceText, readSourceTextCapped, sha256 } from '../ingest/source.js';
 import { applyScope } from '../lineage/scope.js';
 import type { ChatMessage } from '../llm/client.js';
+import type { EmbeddingProvider } from '../ingest/embeddings.js';
 import { Store } from '../store/db.js';
 import { identityNormalizer, isKnownKey, LabelNormalizer, labelKey, cleanLabel } from './labels.js';
 import { modelPathSegments, modelRowsToFacts, parseTableModelReply, tableModelMessages } from './llm.js';
@@ -297,6 +298,190 @@ export interface TableMatrix {
   note: string;
 }
 
+export interface TableMatrixOptions {
+  /** Optional embedder for semantic fallback matching when exact/substring labels miss. */
+  embedder?: EmbeddingProvider;
+  /** Minimum cosine similarity for semantic metric fallback (default 0.72). */
+  semanticThreshold?: number;
+}
+
+const MAX_SEMANTIC_SQL_LABELS = 200;
+const MAX_SEMANTIC_CANDIDATES = 48;
+const METRIC_VECTOR_CACHE_MAX = 2000;
+
+/** Process-wide vector cache for table metric labels & query terms, keyed by embedder model + dimensions + text. */
+const metricVectorCache = new Map<string, number[]>();
+const metricVectorInFlight = new Map<string, Promise<number[] | null>>();
+
+/** Clear cached metric label vectors (for unit tests with distinct mock embedders). */
+export function clearMetricVectorCache(): void {
+  metricVectorCache.clear();
+  metricVectorInFlight.clear();
+}
+
+function cacheMetricVector(key: string, vec: number[]): void {
+  if (metricVectorCache.size >= METRIC_VECTOR_CACHE_MAX) {
+    const oldest = metricVectorCache.keys().next().value;
+    if (oldest !== undefined) metricVectorCache.delete(oldest);
+  }
+  metricVectorCache.set(key, vec);
+}
+
+function labelBigrams(text: string): Set<string> {
+  const normalized = text.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, '');
+  const grams = new Set<string>();
+  if (normalized.length <= 2) {
+    if (normalized) grams.add(normalized);
+    return grams;
+  }
+  for (let idx = 0; idx < normalized.length - 1; idx++) {
+    grams.add(normalized.slice(idx, idx + 2));
+  }
+  return grams;
+}
+
+function lexicalAffinity(candidateText: string, queryGramSets: readonly Set<string>[]): number {
+  const candGrams = labelBigrams(candidateText);
+  if (!candGrams.size) return 0;
+  let best = 0;
+  for (const qGrams of queryGramSets) {
+    let overlap = 0;
+    for (const gram of qGrams) if (candGrams.has(gram)) overlap++;
+    const union = candGrams.size + qGrams.size - overlap;
+    if (union > 0) best = Math.max(best, overlap / union);
+  }
+  return best;
+}
+
+/** Embed texts using the shared metric vector cache with single-flight dedupe across concurrent queries. */
+async function embedMetricTextsCached(embedder: EmbeddingProvider, texts: readonly string[]): Promise<(number[] | null)[]> {
+  const prefix = `${embedder.model}:${embedder.dimensions}\0`;
+  const uniqueTexts = [...new Set(texts)];
+  const toEmbed: string[] = [];
+  const waitPromises = new Map<string, Promise<number[] | null>>();
+
+  for (const text of uniqueTexts) {
+    const key = prefix + text;
+    if (metricVectorCache.has(key)) continue;
+    const pending = metricVectorInFlight.get(key);
+    if (pending) {
+      waitPromises.set(text, pending);
+    } else {
+      toEmbed.push(text);
+    }
+  }
+
+  if (toEmbed.length > 0) {
+    const resolvers = new Map<string, (vec: number[] | null) => void>();
+    for (const text of toEmbed) {
+      const key = prefix + text;
+      const promise = new Promise<number[] | null>((resolve) => resolvers.set(text, resolve));
+      metricVectorInFlight.set(key, promise);
+      waitPromises.set(text, promise);
+    }
+    try {
+      const vecs = await embedder.embed(toEmbed);
+      for (let idx = 0; idx < toEmbed.length; idx++) {
+        const text = toEmbed[idx];
+        const key = prefix + text;
+        const vec = vecs[idx] ?? null;
+        if (vec && vec.length > 0) cacheMetricVector(key, vec);
+        metricVectorInFlight.delete(key);
+        resolvers.get(text)?.(vec);
+      }
+    } catch {
+      for (const text of toEmbed) {
+        metricVectorInFlight.delete(prefix + text);
+        resolvers.get(text)?.(null);
+      }
+    }
+  }
+
+  if (waitPromises.size > 0) await Promise.all(waitPromises.values());
+  return texts.map((text) => metricVectorCache.get(prefix + text) ?? null);
+}
+
+function cosineSimilarity(vecA: readonly number[], vecB: readonly number[]): number {
+  const len = Math.min(vecA.length, vecB.length);
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let idx = 0; idx < len; idx++) {
+    dot += vecA[idx] * vecB[idx];
+    normA += vecA[idx] * vecA[idx];
+    normB += vecB[idx] * vecB[idx];
+  }
+  const denom = Math.sqrt(normA) * Math.sqrt(normB);
+  return denom > 0 ? dot / denom : 0;
+}
+
+async function semanticMetricCandidates(
+  store: Store,
+  embedder: EmbeddingProvider,
+  missingMetrics: readonly string[],
+  opts: { paths?: string[]; subjectPatterns?: string[]; threshold: number },
+): Promise<Map<string, string[]>> {
+  const matchedLabels = new Map<string, string[]>();
+  if (!missingMetrics.length) return matchedLabels;
+  const params: unknown[] = [];
+  const where: string[] = [];
+  if (opts.paths?.length) {
+    params.push(opts.paths);
+    where.push(`(f.source_path = ANY($${params.length}::text[]) OR EXISTS (SELECT 1 FROM unnest($${params.length}::text[]) AS u(prefix) WHERE starts_with(f.source_path, u.prefix || '/')))`);
+  }
+  if (opts.subjectPatterns?.length) {
+    params.push(opts.subjectPatterns);
+    const p = `$${params.length}::text[]`;
+    where.push(`(f.subject ILIKE ANY(${p}) OR f.source_path ILIKE ANY(${p}) OR d.title ILIKE ANY(${p}))`);
+  }
+  const sql = `SELECT f.label_key, min(f.label) AS label, count(*)::int AS freq
+     FROM v_table_facts f LEFT JOIN documents d ON d.id = f.document_id
+     ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+     GROUP BY f.label_key
+     ORDER BY freq DESC, f.label_key
+     LIMIT ${MAX_SEMANTIC_SQL_LABELS}`;
+  const distinct = await store.query<{ label_key: string; label: string; freq: number }>(sql, params).catch(() => []);
+  if (!distinct.length) return matchedLabels;
+
+  const queryGramSets = missingMetrics.map((metric) => labelBigrams(metric));
+  const allCandidates = distinct.map((row) => {
+    const text = row.label_key === cleanLabel(row.label) ? row.label : `${row.label} (${row.label_key.replace(/_/g, ' ')})`;
+    return {
+      key: row.label_key,
+      label: row.label,
+      text,
+      freq: Number(row.freq) || 1,
+      lexical: lexicalAffinity(text, queryGramSets),
+    };
+  });
+  allCandidates.sort((left, right) => {
+    const lexDiff = right.lexical - left.lexical;
+    if (Math.abs(lexDiff) > 1e-6) return lexDiff;
+    return right.freq - left.freq;
+  });
+  const candidates = allCandidates.slice(0, MAX_SEMANTIC_CANDIDATES);
+  try {
+    const texts = [...missingMetrics, ...candidates.map((cand) => cand.text)];
+    const vecs = await embedMetricTextsCached(embedder, texts);
+    if (vecs.length !== texts.length) return matchedLabels;
+    const metricVecs = vecs.slice(0, missingMetrics.length);
+    const candVecs = vecs.slice(missingMetrics.length);
+    for (let mi = 0; mi < missingMetrics.length; mi++) {
+      const mVec = metricVecs[mi];
+      if (!mVec) continue;
+      const scored = candidates
+        .map((cand, ci) => ({ key: cand.key, score: candVecs[ci] ? cosineSimilarity(mVec, candVecs[ci]!) : 0 }))
+        .filter((entry) => entry.score >= opts.threshold)
+        .sort((left, right) => right.score - left.score)
+        .slice(0, 3);
+      if (scored.length) matchedLabels.set(missingMetrics[mi], scored.map((entry) => entry.key));
+    }
+  } catch {
+    /* semantic fallback is best-effort */
+  }
+  return matchedLabels;
+}
+
 interface FactRow {
   source_path: string;
   subject: string | null;
@@ -344,7 +529,7 @@ function naturalColumn(f: FactRow): string {
  * Metrics × subjects × periods in one call: for each subject and metric, the
  * cell of each period, with its value as written, unit, scale and line.
  */
-export async function tableMatrix(store: Store, q: TableQuery): Promise<TableMatrix> {
+export async function tableMatrix(store: Store, q: TableQuery, opts: TableMatrixOptions = {}): Promise<TableMatrix> {
   const metrics = [...new Set(q.metrics.map((m) => m.trim()).filter(Boolean))];
   if (!metrics.length) throw new Error('knode_table: name at least one metric');
   const mapped = new Map((await store.query<{ label_key: string; canonical: string }>(`SELECT label_key, canonical FROM table_label_keys`)).map((r) => [r.label_key, r.canonical]));
@@ -375,9 +560,11 @@ export async function tableMatrix(store: Store, q: TableQuery): Promise<TableMat
     const aliases = Array.isArray(ent[0]?.aliases) ? (ent[0].aliases as unknown[]).filter((a): a is string => typeof a === 'string') : [];
     spellings.set(s, [s, ...aliases].filter((x) => x.length >= 2));
   }
+  const subjectPatterns = subjects.length
+    ? [...new Set([...spellings.values()].flat())].map((x) => `%${x.replace(/[%_\\]/g, (c) => `\\${c}`)}%`)
+    : undefined;
   if (subjects.length) {
-    const all = [...new Set([...spellings.values()].flat())].map((x) => `%${x.replace(/[%_\\]/g, (c) => `\\${c}`)}%`);
-    params.push(all);
+    params.push(subjectPatterns);
     const p = `$${params.length}::text[]`;
     where.push(`(f.subject ILIKE ANY(${p}) OR f.source_path ILIKE ANY(${p}) OR d.title ILIKE ANY(${p}))`);
   }
@@ -392,10 +579,61 @@ export async function tableMatrix(store: Store, q: TableQuery): Promise<TableMat
     params,
   );
   const truncated = facts.length > FACT_CAP;
-  const rows = facts.slice(0, FACT_CAP);
+  let rows = facts.slice(0, FACT_CAP);
+  const semanticKeys = new Map<string, Set<string>>();
+  if (opts.embedder) {
+    const hitMetrics = new Set<string>();
+    for (const factRow of rows) {
+      for (const mk of metricKeys) {
+        if (
+          factRow.label_key === mk.key ||
+          factRow.label.toLowerCase() === mk.raw ||
+          cleanLabel(factRow.label) === mk.raw ||
+          (contains && factRow.label.toLowerCase().includes(mk.metric.toLowerCase()))
+        ) {
+          hitMetrics.add(mk.metric);
+        }
+      }
+    }
+    const missingForSemantic = metrics.filter((metric) => !hitMetrics.has(metric));
+    if (missingForSemantic.length > 0) {
+      const matched = await semanticMetricCandidates(store, opts.embedder, missingForSemantic, {
+        paths: q.paths,
+        subjectPatterns,
+        threshold: opts.semanticThreshold ?? 0.72,
+      });
+      const extraKeys = [...new Set([...matched.values()].flat())];
+      for (const [metric, keys] of matched) semanticKeys.set(metric, new Set(keys));
+      if (extraKeys.length > 0) {
+        const semParams: unknown[] = [extraKeys];
+        const semWhere = [`f.label_key = ANY($1::text[])`];
+        if (q.paths?.length) {
+          semParams.push(q.paths);
+          semWhere.push(`(f.source_path = ANY($${semParams.length}::text[]) OR EXISTS (SELECT 1 FROM unnest($${semParams.length}::text[]) AS u(prefix) WHERE starts_with(f.source_path, u.prefix || '/')))`);
+        }
+        if (subjectPatterns?.length) {
+          semParams.push(subjectPatterns);
+          const sp = `$${semParams.length}::text[]`;
+          semWhere.push(`(f.subject ILIKE ANY(${sp}) OR f.source_path ILIKE ANY(${sp}) OR d.title ILIKE ANY(${sp}))`);
+        }
+        semParams.push(FACT_CAP);
+        const extraFacts = await store.query<FactRow>(
+          `SELECT f.source_path, f.subject, f.doc_period, d.title, f.table_no, f.table_title, f.line, f.section, f.label, f.label_key,
+                  f.period, f.period_key, f.period_span, f.value_num, f.value_text, f.unit, f.scale, f.scale_factor, f.parser, f.confidence
+           FROM v_table_facts f LEFT JOIN documents d ON d.id = f.document_id
+           WHERE ${semWhere.join(' AND ')}
+           ORDER BY f.source_path, f.table_no, f.line, f.col
+           LIMIT $${semParams.length}`,
+          semParams,
+        );
+        rows = [...rows, ...extraFacts];
+      }
+    }
+  }
 
   // which metric a fact answers: by key or exact label first; by containment only for a metric nothing else matched in that document
-  const exactOf = (f: FactRow, m: (typeof metricKeys)[number]) => f.label_key === m.key || f.label.toLowerCase() === m.raw || cleanLabel(f.label) === m.raw;
+  const exactOf = (f: FactRow, m: (typeof metricKeys)[number]) =>
+    f.label_key === m.key || f.label.toLowerCase() === m.raw || cleanLabel(f.label) === m.raw || (semanticKeys.get(m.metric)?.has(f.label_key) ?? false);
   const subjectOf = (f: FactRow): string | null => {
     if (!subjects.length) return f.subject ?? f.title ?? f.source_path;
     const hay = `${f.subject ?? ''} ${f.title ?? ''} ${f.source_path}`.toLowerCase();
