@@ -215,7 +215,10 @@ export async function applyDocScope(ctx: ApplyDocContext, file: string, root: Do
     ? mindMapChunks(mindMap, config.ingest.chunkSize).map((content) => ({ content, tokenCount: estimateTokens(content) }))
     : code
       ? await chunkCode(file, parsed.body, config.ingest)
-      : await chunkText(file, parsed.body, config.ingest, { markdown: source.derived || undefined });
+      : await chunkText(file, parsed.body, config.ingest, {
+          markdown: source.derived || undefined,
+          context: { title, date: docDate ? docDate.slice(0, 10) : null },
+        });
   if (registry.hasHandlers('chunk')) {
     pieces = (await registry.filter('chunk', pieces, {
       path: file, root, dataDir: store.dataDir, text: parsed.body,
