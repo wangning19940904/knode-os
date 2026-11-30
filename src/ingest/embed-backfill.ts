@@ -69,7 +69,8 @@ export async function pendingEmbeddings(store: Store, model: string): Promise<nu
   return row?.n ?? 0;
 }
 
-async function writeVector(store: Store, chunkId: string, model: string, vec: number[]): Promise<boolean> {
+/** Write one chunk's vector, unless the chunk has gone with its document in the meantime. */
+export async function writeVector(store: Store, chunkId: string, model: string, vec: number[]): Promise<boolean> {
   try {
     // the chunk may have gone with its document in the meantime
     const rows = await store.query<{ chunk_id: string }>(

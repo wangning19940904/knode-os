@@ -2,9 +2,9 @@ import path from 'node:path';
 import { Store } from '../store/db.js';
 import { toDateString } from '../store/temporal.js';
 import {
-  datedClaimCounts, DISAGREEMENTS_PAGE, disagreements, extendsName, MENTION_BROAD_CORPUS, MENTION_BROAD_SHARE, MENTION_MIN_DOCS, rootsOf, timelinePeriods, usableName,
+  datedClaimCounts, DISAGREEMENTS_PAGE, disagreements, extendsName, MENTION_BROAD_CORPUS, MENTION_BROAD_SHARE, MENTION_MIN_DOCS, MENTION_SCAN_CHUNKS, planMentionPage, rootsOf, timelinePeriods, usableName,
 } from './corpus-views.js';
-import { PagesContext, regeneratePage, restoreArchived } from './pages.js';
+import { pageEmbeddingBatch, PagePlan, PagesContext, regeneratePage, restoreArchived, splitPagePath } from './pages.js';
 
 /**
  * Creating and refreshing the pages across documents (./corpus-views.ts):
@@ -21,7 +21,20 @@ export interface CorpusPassOptions {
   focus?: { entities?: string[]; claims?: string[] };
   /** Mention pages created at most; default one per four documents, 30 to 300, as entity pages. */
   maxMentions?: number;
+  /** Mention pages planned at once ahead of their writes (`MENTION_PLAN_CONCURRENCY`); 1 plans each just before it is written. */
+  planConcurrency?: number;
+  /** The chunks a mention page's scan reads at most (tests only; default MENTION_SCAN_CHUNKS). */
+  mentionScanChunks?: number;
 }
+
+/**
+ * Mention pages planned at once. Planning is one read of the chunk index a family (src/wiki/corpus-views.ts
+ * `documentsNaming`), and a pass plans every mention page its extraction touched: on the 2026-11 rebuild of
+ * real-mudabench those reads, one after another, were most of the time a pass had no model call in flight. They
+ * read and write nothing another plan reads (see `ensureMentionPages`), so they go side by side; the pages are
+ * still written one at a time, in order.
+ */
+export const MENTION_PLAN_CONCURRENCY = 8;
 
 /** Mention pages a focused pass creates at most: each is a file the next sync indexes and embeds. */
 const MENTION_PAGES_PER_PASS = 30;
@@ -33,10 +46,16 @@ async function livePages(store: Store, kind: string): Promise<string[]> {
 /** Write (or bring up to date) each path; returns the ones written. */
 async function writeAll(ctx: PagesContext, paths: string[], kind: Parameters<typeof regeneratePage>[2], actor: string): Promise<string[]> {
   const written: string[] = [];
+  // the pages' chunks embedded together once they are written (pageEmbeddingBatch)
+  const batch = pageEmbeddingBatch(ctx);
   for (const p of paths) {
     restoreArchived(ctx.dataDir, p);
-    if ((await regeneratePage(ctx, p, kind, { actor })) === 'regenerated') written.push(p);
+    if ((await regeneratePage(batch.ctx, p, kind, { actor })) === 'regenerated') {
+      written.push(p);
+      batch.wrote(p);
+    }
   }
+  await batch.flush();
   return written;
 }
 
@@ -172,8 +191,59 @@ export async function ensureMentionPages(ctx: PagesContext, opts: CorpusPassOpti
       fresh++;
     }
   }
-  const written = await writeAll(ctx, paths, 'mentions', actor);
+  const written = await writeMentions(ctx, paths, actor, opts);
   if (written.length > 0 || !focus) await regeneratePage(ctx, 'wiki/mentions/index.md#mentions', 'mentions_index', { actor });
+  return written;
+}
+
+/**
+ * The mention pages `paths`, as `writeAll` writes them — one at a time, in order — with their plans made ahead,
+ * `planConcurrency` at once. A plan reads entities, documents and chunks; a write changes pages, deps and the
+ * chunks of its own file under wiki/, and nothing else a plan reads. The scan counts wiki chunks against its cap
+ * before leaving them out, so the one way an earlier write of this pass can change a later plan is to bring that
+ * count to the cap (or, for a page that reached it, to change which chunks fill it). A plan whose count plus the
+ * chunks written since could reach the cap is made again just before its write, as it always was; every other is
+ * the plan it would have been. What the pages hold is the same either way; only the time changes.
+ */
+async function writeMentions(ctx: PagesContext, paths: string[], actor: string, opts: CorpusPassOptions): Promise<string[]> {
+  const width = Math.max(1, opts.planConcurrency ?? MENTION_PLAN_CONCURRENCY);
+  const cap = opts.mentionScanChunks ?? MENTION_SCAN_CHUNKS;
+  const planOpts = { scanChunks: cap };
+  const ahead: (Promise<{ plan: PagePlan | null; scanned: number }> | undefined)[] = new Array(paths.length);
+  let next = 0;
+  // a window of plans in flight ahead of the write: each write starts the plan `width` places further on
+  const start = () => {
+    if (width === 1 || next >= paths.length) return;
+    const i = next++;
+    ahead[i] = planMentionPage(ctx, paths[i], planOpts);
+    // a failed plan is made again at its write, where its error surfaces as it always did
+    ahead[i]!.catch(() => {});
+  };
+  for (let k = 0; k < width; k++) start();
+  const written: string[] = [];
+  let added = 0;
+  // the pages' chunks embedded together once they are written (pageEmbeddingBatch): a plan reads no vector
+  const batch = pageEmbeddingBatch(ctx);
+  for (let i = 0; i < paths.length; i++) {
+    const p = paths[i];
+    restoreArchived(ctx.dataDir, p);
+    const early = await ahead[i]?.catch(() => null);
+    ahead[i] = undefined;
+    start();
+    const plan = early && early.scanned + added < cap ? early.plan : (await planMentionPage(ctx, p, planOpts)).plan;
+    const outcome = await regeneratePage(batch.ctx, p, 'mentions', { actor, plan });
+    if (outcome === 'regenerated') {
+      written.push(p);
+      batch.wrote(p);
+      // the chunks this write put under wiki/: what a later plan's scan may now count
+      const [{ n }] = await ctx.store.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM chunks c JOIN documents d ON d.id = c.document_id WHERE d.path = $1`,
+        [splitPagePath(p).file],
+      );
+      added += n;
+    }
+  }
+  await batch.flush();
   return written;
 }
 

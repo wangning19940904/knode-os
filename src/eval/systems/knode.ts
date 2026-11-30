@@ -346,7 +346,7 @@ async function adoptIndex(s: KnodeState, env: SystemEnv, cfg: KnodeConfig): Prom
   const cloned = await cloneSchema(cfg.database, rec.schema, s.ws, cfg.embedding.dimensions);
   fs.writeFileSync(indexRecordFile(s), JSON.stringify({ kind, schema: cloned.schema, workspace: path.resolve(s.ws) } satisfies IndexRecord, null, 2));
   pointTo(s, { kind, schema: cloned.schema });
-  env.log(`knode: cloned schema ${rec.schema} into ${cloned.schema} (${cloned.tables} tables, ${cloned.rows} rows, ${Date.now() - t0} ms)`);
+  env.log(`knode: cloned schema ${rec.schema} into ${cloned.schema} (${cloned.tables} tables, ${cloned.rows} rows, ${Date.now() - t0} ms${cloned.added?.length ? `; made before this version added ${cloned.added.join(', ')}: left empty` : ''})`);
 }
 
 /** `raw/docs/<x>` → corpus path `<x>`; a generated page → the documents it was made from. */

@@ -14,7 +14,7 @@ import path from 'node:path';
 
 const held = new Set<string>();
 
-export function evalTempDir(kind: string): { root: string; cleanup: () => void } {
+export function evalTempDir(kind: string): { root: string; cleanup: () => void; cleanupLater: () => void } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `knode-eval-${kind}-${process.pid}-`));
   held.add(root);
   return {
@@ -22,6 +22,11 @@ export function evalTempDir(kind: string): { root: string; cleanup: () => void }
     cleanup: () => {
       fs.rmSync(root, { recursive: true, force: true });
       held.delete(root);
+    },
+    // removed off the event loop: a question's copy of a large corpus took seconds to remove, and nothing waits for it
+    cleanupLater: () => {
+      held.delete(root);
+      void fs.promises.rm(root, { recursive: true, force: true }).catch(() => {});
     },
   };
 }

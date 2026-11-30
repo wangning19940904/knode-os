@@ -11,6 +11,7 @@ import { buildFixturePack } from '../src/eval/packs/fixture.js';
 import { writeReport } from '../src/eval/report.js';
 import { runEval } from '../src/eval/run.js';
 import { RunStore } from '../src/eval/runstore.js';
+import { SCHEMA_VERSION } from '../src/store/migrations.js';
 import { ScriptedBackend, scriptedJudge } from './helpers/eval-scripted.js';
 import { runWorkspaceDir } from '../src/eval/root.js';
 
@@ -229,6 +230,31 @@ describe.skipIf(!ready)('an evaluation on PostgreSQL', () => {
     // the update batches grew the clone, not the base
     expect(await chunks(record.schema)).toBeGreaterThan(before);
     expect(await chunks(schemaOf(base)!)).toBe(before);
+  }, 300_000);
+
+  it('reuses a build made before a migration that only added tables: they are left empty and the store finishes them on open', async () => {
+    const old = path.join(tmp, 'runs', 'pg-old');
+    await runEval({ packs: [packDir], systems: ['knode-ask'], runDir: old, quota: false, suites: ['usage'], skipScoring: true, databaseUrl, overrides: { chat: new ScriptedBackend(), judge, embedder } });
+    // the build as schema version 21 left it: no table facts (version 22 added them and nothing else)
+    const schema = schemaOf(old)!;
+    await inRunDatabase(`DROP VIEW "${schema}".v_table_facts; DROP TABLE "${schema}".table_facts, "${schema}".table_label_keys; UPDATE "${schema}".meta SET value = '{"v": 21, "name": "claim-rekey"}'::jsonb WHERE key = 'schema_version'`);
+    const before = await chunks(schema);
+    const lines: string[] = [];
+    const reuse = path.join(tmp, 'runs', 'pg-old-reuse');
+    await runEval({ packs: [packDir], systems: ['knode-ask'], runDir: reuse, quota: false, suites: ['usage'], skipScoring: true, databaseUrl, reuseBuildsFrom: old, onProgress: (m) => lines.push(m), overrides: { chat: new ScriptedBackend(), judge, embedder } });
+    expect(lines.filter((l) => /building afresh/.test(l))).toEqual([]);
+    expect(lines.some((l) => /cloned schema eval_\w+ into eval_\w+ \(.*; made before this version added table_facts, table_label_keys: left empty\)/.test(l))).toBe(true);
+    const store = new RunStore(reuse);
+    expect((store.allBuilds().find((b) => b.system === 'knode')!.notes as { reusedFrom?: string }).reusedFrom).toBe('pg-old');
+    expect(store.allAnswers().filter((a) => a.error)).toEqual([]);
+    expect(store.allAnswers().some((a) => a.system === 'knode-ask')).toBe(true);
+    const record = JSON.parse(fs.readFileSync(path.join(runWorkspaceDir(reuse, 'fixture-life'), '.knode', 'eval-index.json'), 'utf8')) as { schema: string };
+    expect(await chunks(record.schema)).toBe(before);
+    // opened, the clone is at this code's version with the tables it adds; the old build is as it was
+    const version = async (s: string) => (await inRunDatabase(`SELECT (value->>'v')::int AS v FROM "${s}".meta WHERE key = 'schema_version'`) as { v: number }[])[0].v;
+    expect(await version(record.schema)).toBe(SCHEMA_VERSION);
+    expect(await version(schema)).toBe(21);
+    expect((await inRunDatabase(`SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema = '${record.schema}' AND table_name IN ('table_facts', 'table_label_keys')`) as { n: number }[])[0].n).toBe(2);
   }, 300_000);
 
   it('builds afresh, saying why, when the reused build\'s schema is gone', async () => {

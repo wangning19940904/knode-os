@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { okfGenerated } from '../okf/index.js';
 import { excerptOf, lastOpener } from '../search/excerpts.js';
-import { gramQuery, MATCH_INDEXES, matchIndexReady, termGrams } from '../store/grams.js';
+import { gramQuery, MATCH_INDEXES, matchIndexReady, phraseGrams, termGrams } from '../store/grams.js';
 import { Store } from '../store/db.js';
 import { Params, toDateString, toIso } from '../store/temporal.js';
 import type { PageGenerator, PagePlan } from './pages.js';
@@ -49,7 +49,7 @@ const linked = (name: string, page: string | null | undefined) => (page ? `[[${n
  */
 export const MENTION_PAGE_DOCS = 100;
 /** Chunks naming the family read at most for one page: past that the page says "at least". */
-const MENTION_SCAN_CHUNKS = 4000;
+export const MENTION_SCAN_CHUNKS = 4000;
 /** Variants a family takes at most, the most mentioned first. */
 const MENTION_VARIANTS = 40;
 /** Documents below which a family keeps no page: one or two are what the entity page and search show. */
@@ -167,26 +167,59 @@ const LOCATOR = /^(?:…\s*)?(第[一二三四五六七八九十百千零〇两\
 interface MentionDoc { path: string; title: string; sha: string; names: [string, number][]; locators: string[]; excerpt: string | null }
 
 /**
+ * The chunks holding any of `anchors` (lowercased names), MENTION_SCAN_CHUNKS at most. Wiki pages name a
+ * family too, and are left out by the caller. Three ways, by what the gram index can serve:
+ *
+ * - every anchor is one run (`termGrams`): the index alone, as before — its candidates, which the caller's
+ *   own read of the text then decides;
+ * - an anchor is a phrase of several runs ("hain celestial group", "公允价值变动净收益/(损失)", a name in two
+ *   scripts) and every anchor has a run the index holds (`phraseGrams`): the index narrows, and the text
+ *   decides here, so the chunks are the ones the scan below finds. On the 2026-11 build of real-mudabench
+ *   (129,143 chunks, 115 MB) 5,455 of 13,989 families were of this kind and each read every chunk, 1 to 15 s
+ *   a family and one family at a time: nearly half of the build's wall time had no model call in flight.
+ *   Sampled there, the same chunks in 0.02 to 0.5 s;
+ * - an anchor has no such run ("a股"), or the index is not ready: every chunk is read.
+ *
+ * Past MENTION_SCAN_CHUNKS matches the page says "at least": which of them are read was whatever the scan
+ * reached first, which differs from one scan to the next (PostgreSQL starts a scan where another one is). The
+ * phrase way takes them in document order, so a build's page is the same page when it is planned again.
+ */
+async function chunksNaming(store: Store, anchors: string[], cap = MENTION_SCAN_CHUNKS): Promise<{ id: string }[]> {
+  const p = new Params();
+  const scan = () => `(${anchors.map((a) => `strpos(lower(c.content), ${p.add(a)}) > 0`).join(' OR ')})`;
+  const ready = matchIndexReady(store, 'chunks');
+  const terms = anchors.map(termGrams);
+  if (ready && terms.every((g) => g.length > 0)) {
+    // the index lookup on its own: joined directly, a planner without statistics evaluates match_grams on every chunk
+    return store.query<{ id: string }>(`SELECT c.id FROM chunks c WHERE ${MATCH_INDEXES.chunks.expr('c')} @@ ${p.add(gramQuery(terms, 1))}::tsquery LIMIT ${p.add(cap)}`, p.list);
+  }
+  const phrases = anchors.map(phraseGrams);
+  if (ready && phrases.every((g) => g.length > 0)) {
+    // the lookup materialized first, for the same reason; then the text of its candidates alone
+    const candidates = `SELECT c.id FROM chunks c WHERE ${MATCH_INDEXES.chunks.expr('c')} @@ ${p.add(gramQuery(phrases, 1))}::tsquery`;
+    return store.query<{ id: string }>(
+      `WITH candidates AS MATERIALIZED (${candidates})
+       SELECT c.id FROM chunks c JOIN candidates k ON k.id = c.id WHERE ${scan()}
+       ORDER BY c.document_id, c.seq LIMIT ${p.add(cap)}`,
+      p.list,
+    );
+  }
+  return store.query<{ id: string }>(`SELECT c.id FROM chunks c WHERE ${scan()} LIMIT ${p.add(cap)}`, p.list);
+}
+
+/**
  * The source documents that name any of `names`, each with how often it uses
  * which name, the numbered units the hits are in, and its first passage. The
  * chunks come through the gram index (`excerptsForQuestion` does the same at
  * question time); a hit is what `nameHits` counts.
  */
-export async function documentsNaming(store: Store, names: string[]): Promise<{ docs: MentionDoc[]; capped: boolean }> {
+export async function documentsNaming(store: Store, names: string[], cap = MENTION_SCAN_CHUNKS): Promise<{ docs: MentionDoc[]; capped: boolean; scanned: number }> {
   const anchors = [...new Set(names.map((n) => n.toLowerCase().trim()))].filter(usableName);
-  if (anchors.length === 0) return { docs: [], capped: false };
+  if (anchors.length === 0) return { docs: [], capped: false, scanned: 0 };
   const display = new Map<string, string>();
   for (const n of names) if (!display.has(n.toLowerCase().trim())) display.set(n.toLowerCase().trim(), n.trim());
-  const p = new Params();
-  const grams = anchors.map(termGrams);
-  const indexed = matchIndexReady(store, 'chunks') && grams.every((g) => g.length > 0);
-  const match = indexed
-    ? `${MATCH_INDEXES.chunks.expr('c')} @@ ${p.add(gramQuery(grams, 1))}::tsquery`
-    : `(${anchors.map((a) => `strpos(lower(c.content), ${p.add(a)}) > 0`).join(' OR ')})`;
-  // the index lookup on its own: joined directly, a planner without statistics evaluates match_grams on
-  // every chunk. Wiki pages name the family too, and are left out after it.
-  const hits = await store.query<{ id: string }>(`SELECT c.id FROM chunks c WHERE ${match} LIMIT ${p.add(MENTION_SCAN_CHUNKS)}`, p.list);
-  if (hits.length === 0) return { docs: [], capped: false };
+  const hits = await chunksNaming(store, anchors, cap);
+  if (hits.length === 0) return { docs: [], capped: false, scanned: 0 };
   const q = new Params([hits.map((h) => h.id)]);
   const rows = await store.query<{ document_id: string; seq: number; content: string; path: string; title: string | null; sha256: string }>(
     `SELECT c.document_id, c.seq, c.content, d.path, d.title, d.sha256
@@ -228,7 +261,44 @@ export async function documentsNaming(store: Store, names: string[]): Promise<{ 
     names: [...d.counts].map(([a, n]) => [display.get(a) ?? a, n] as [string, number]).sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0])),
     locators: [...d.units],
   }));
-  return { docs, capped: hits.length >= MENTION_SCAN_CHUNKS };
+  return { docs, capped: hits.length >= cap, scanned: hits.length };
+}
+
+/**
+ * A mention page's plan (the generator's `plan`), and how many chunks its scan read (`scanned`, the count
+ * MENTION_SCAN_CHUNKS caps). The scan reads wiki chunks too and leaves them out after it, so what an earlier write
+ * of a wiki page changes is that count alone: a page planned ahead of other pages' writes is still the page it would
+ * plan after them while `scanned` plus the chunks they wrote stays under the cap (`ensureMentionPages`).
+ */
+export async function planMentionPage(ctx: { store: Store }, pagePath: string, opts: { scanChunks?: number } = {}): Promise<{ plan: PagePlan | null; scanned: number }> {
+  const id = path.posix.basename(pagePath, '.md');
+  const [e] = await ctx.store.query<FamilyEntity & { canonical_id: string | null }>(
+    `SELECT id, name, type, aliases, fold_sha, wiki_path, canonical_id FROM entities WHERE id = $1 AND tx_to IS NULL`,
+    [id],
+  );
+  if (!e || e.canonical_id || !usableName(e.name)) return { plan: null, scanned: 0 };
+  const variants = await familyOf(ctx.store, e);
+  const aliases = Array.isArray(e.aliases) ? e.aliases.filter((a): a is string => typeof a === 'string') : [];
+  const names = [e.name, ...aliases, ...variants.map((v) => v.name)];
+  const { docs, capped, scanned } = await documentsNaming(ctx.store, names, opts.scanChunks);
+  if (docs.length < Math.min(2, MENTION_MIN_DOCS)) return { plan: null, scanned };
+  // a name in more than half of a corpus of twenty documents or more (中华人民共和国 in every statute
+  // chapter, an alias such as 本法) lists nearly everything: the sources index does that already
+  const [{ n: corpus }] = await ctx.store.query<{ n: number }>(`SELECT count(*)::int AS n FROM documents WHERE root = 'docs' AND status = 'indexed'`);
+  if (corpus >= MENTION_BROAD_CORPUS && docs.length > corpus * MENTION_BROAD_SHARE) return { plan: null, scanned };
+  const uses = (d: MentionDoc) => d.names.reduce((a, [, n]) => a + n, 0);
+  const listed = docs.length <= MENTION_PAGE_DOCS ? docs
+    : [...docs].sort((a, b) => uses(b) - uses(a) || (a.path < b.path ? -1 : 1)).slice(0, MENTION_PAGE_DOCS).sort((a, b) => (a.path < b.path ? -1 : 1));
+  const page: PagePlan = {
+    deps: [
+      { kind: 'entity', id: e.id, required: true, sha: e.fold_sha },
+      ...variants.map((v) => ({ kind: 'entity' as const, id: v.id, sha: v.fold_sha })),
+      ...listed.map((d) => ({ kind: 'document' as const, id: d.path, sha: d.sha })),
+    ],
+    inputsSha: sha16(['mentions@1', e.fold_sha, e.name, e.wiki_path, aliases, variants.map((v) => [v.id, v.name]), docs.length, capped, listed.map((d) => [d.path, d.sha, d.title])]),
+    data: { entity: { id: e.id, name: e.name, type: e.type, wiki_path: e.wiki_path, aliases }, variants: variants.map((v) => v.name), docs: listed, total: docs.length, capped },
+  };
+  return { plan: page, scanned };
 }
 
 const mentions: PageGenerator = {
@@ -237,34 +307,7 @@ const mentions: PageGenerator = {
   llm: false,
   mode: 'file',
   async plan(ctx, pagePath) {
-    const id = path.posix.basename(pagePath, '.md');
-    const [e] = await ctx.store.query<FamilyEntity & { canonical_id: string | null }>(
-      `SELECT id, name, type, aliases, fold_sha, wiki_path, canonical_id FROM entities WHERE id = $1 AND tx_to IS NULL`,
-      [id],
-    );
-    if (!e || e.canonical_id || !usableName(e.name)) return null;
-    const variants = await familyOf(ctx.store, e);
-    const aliases = Array.isArray(e.aliases) ? e.aliases.filter((a): a is string => typeof a === 'string') : [];
-    const names = [e.name, ...aliases, ...variants.map((v) => v.name)];
-    const { docs, capped } = await documentsNaming(ctx.store, names);
-    if (docs.length < Math.min(2, MENTION_MIN_DOCS)) return null;
-    // a name in more than half of a corpus of twenty documents or more (中华人民共和国 in every statute
-    // chapter, an alias such as 本法) lists nearly everything: the sources index does that already
-    const [{ n: corpus }] = await ctx.store.query<{ n: number }>(`SELECT count(*)::int AS n FROM documents WHERE root = 'docs' AND status = 'indexed'`);
-    if (corpus >= MENTION_BROAD_CORPUS && docs.length > corpus * MENTION_BROAD_SHARE) return null;
-    const uses = (d: MentionDoc) => d.names.reduce((a, [, n]) => a + n, 0);
-    const listed = docs.length <= MENTION_PAGE_DOCS ? docs
-      : [...docs].sort((a, b) => uses(b) - uses(a) || (a.path < b.path ? -1 : 1)).slice(0, MENTION_PAGE_DOCS).sort((a, b) => (a.path < b.path ? -1 : 1));
-    const page: PagePlan = {
-      deps: [
-        { kind: 'entity', id: e.id, required: true, sha: e.fold_sha },
-        ...variants.map((v) => ({ kind: 'entity' as const, id: v.id, sha: v.fold_sha })),
-        ...listed.map((d) => ({ kind: 'document' as const, id: d.path, sha: d.sha })),
-      ],
-      inputsSha: sha16(['mentions@1', e.fold_sha, e.name, e.wiki_path, aliases, variants.map((v) => [v.id, v.name]), docs.length, capped, listed.map((d) => [d.path, d.sha, d.title])]),
-      data: { entity: { id: e.id, name: e.name, type: e.type, wiki_path: e.wiki_path, aliases }, variants: variants.map((v) => v.name), docs: listed, total: docs.length, capped },
-    };
-    return page;
+    return (await planMentionPage(ctx, pagePath)).plan;
   },
   async render(_ctx, _pagePath, plan) {
     const e = plan.data.entity as { id: string; name: string; type: string; wiki_path: string | null; aliases: string[] };

@@ -593,8 +593,8 @@ export function linkTreeSync(src: string, dest: string): void {
 }
 
 export function isolatedCopy(src: string, name = 'kb'): { dir: string; cleanup: () => void } {
-  const { root, cleanup } = evalTempDir('ro');
+  const { root, cleanupLater } = evalTempDir('ro');
   const dir = path.join(root, name);
   linkTreeSync(src, dir);
-  return { dir, cleanup };
+  return { dir, cleanup: cleanupLater };
 }
