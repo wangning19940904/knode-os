@@ -14,6 +14,7 @@ import { runDocumentPass } from '../src/ingest/background.js';
 import { rebuild } from '../src/lineage/rebuild.js';
 import { sync } from '../src/ingest/sync.js';
 import { LlmClient } from '../src/llm/client.js';
+import { stripChunkContext } from '../src/ingest/chunker.js';
 import { applySuggestion } from '../src/pack/learn.js';
 import { ensureDefaultAgents } from '../src/research/agents.js';
 import { queryClaims } from '../src/store/claims.js';
@@ -257,7 +258,7 @@ describe('extracting a long document in segments', () => {
       `SELECT ch.content FROM claims c JOIN chunks ch ON ch.id = c.chunk_id WHERE c.statement = $1`,
       ['CATL在第3段提到的事实'],
     );
-    const at = text.indexOf(row.content.slice(0, 120));
+    const at = text.indexOf(stripChunkContext(row.content).slice(0, 120));
     expect(at).toBeGreaterThanOrEqual(segs[2].start);
     expect(at).toBeLessThan(segs[2].end);
   });

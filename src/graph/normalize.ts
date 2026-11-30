@@ -174,3 +174,26 @@ export function weakSpelling(key: string): boolean {
   if (/^\d+$/.test(key)) return key.length < 5;
   return /^[a-z0-9]+$/.test(key) && key.length < 3;
 }
+
+const GENERIC_SELF_REFS = new Set([
+  '本行', '本公司', '公司', '本集团', '集团', '本司', '我司', '我公司', '我行', '我们',
+  '发行人', '上市银行', '上市公司', '母公司', '子公司', '作者', '笔者', '本人', '报告主体',
+  '主体', '该行', '该公司', '该集团', '该企业', '本企业', '银行', '企业', '机构',
+  'company', 'bank', 'group', 'issuer', 'registrant', 'corporation', 'firm', 'organization',
+  'enterprise', 'we', 'us', 'our', 'author', 'parent company', 'holding company', 'subsidiary',
+]);
+
+function normalizeGenericCandidate(raw: string): string {
+  return raw
+    .normalize('NFKC')
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:the|our|this|a|an)\s+/, '')
+    .replace(/\s+/g, ' ');
+}
+
+/** True when a name is a generic document self-reference ("本行", "本公司", "the Company", "we") that must never become a shared graph hub. */
+export function isGenericSelfReference(name: string): boolean {
+  const normalized = normalizeGenericCandidate(name);
+  return normalized.length > 0 && GENERIC_SELF_REFS.has(normalized);
+}

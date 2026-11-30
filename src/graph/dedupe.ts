@@ -38,6 +38,8 @@ export interface DedupeOptions {
   onProgress?: (msg: string) => void;
   /** Cosine similarity floor for the embedding signal. */
   threshold?: number;
+  /** Lower cosine floor for cross-script/bilingual candidates (e.g. 英伟达 ↔ NVIDIA/NVDA) when an LLM judge verifies pairs. */
+  crossScriptThreshold?: number;
   /** Most-mentioned entities considered for the embedding pass. */
   maxEmbedded?: number;
   maxSuggestions?: number;
@@ -152,6 +154,8 @@ export async function auditDuplicateEntities(
   const { store } = ctx;
   const progress = opts.onProgress ?? (() => {});
   const threshold = opts.threshold ?? 0.92;
+  const reviewJudgeActive = (ctx.config.review?.llmJudge ?? 'off') !== 'off' && Boolean(ctx.judge?.enabled || ctx.llm?.enabled);
+  const crossScriptThreshold = opts.crossScriptThreshold ?? (reviewJudgeActive ? Math.min(threshold, 0.74) : threshold);
   const stats: DedupeStats = { candidates: 0, suggested: 0, embedded: 0, judged: 0, codesApart: 0, llmRejected: 0, autoMerged: 0, leftToPerson: 0 };
 
   const entities = await store.query<EntityLite>(
@@ -284,12 +288,84 @@ export async function auditDuplicateEntities(
          FROM entity_embeddings a JOIN entity_embeddings b ON b.entity_id <> a.entity_id
          JOIN entities eb ON eb.id = b.entity_id AND eb.tx_to IS NULL AND eb.canonical_id IS NULL
          WHERE a.entity_id = $1
-         ORDER BY a.embedding <=> b.embedding LIMIT 3`,
+         ORDER BY a.embedding <=> b.embedding LIMIT 5`,
         [e.id],
       );
+      const eHasCjk = isCjk(e.name);
       for (const r of rows) {
         const other = byId.get(r.entity_id);
-        if (other && r.sim >= threshold) propose(e, other, Number(r.sim.toFixed(3)), `语义相似度 ${r.sim.toFixed(2)}`);
+        if (!other) continue;
+        const isCrossScript = eHasCjk !== isCjk(other.name) && e.type !== 'concept' && other.type !== 'concept';
+        const floor = isCrossScript ? crossScriptThreshold : threshold;
+        if (r.sim >= floor) {
+          propose(
+            e,
+            other,
+            Number(r.sim.toFixed(3)),
+            isCrossScript ? `跨语言语义相似度 ${r.sim.toFixed(2)}` : `语义相似度 ${r.sim.toFixed(2)}`,
+          );
+        }
+      }
+    }
+  }
+
+  // 5. shared rare-neighbor topology overlap (surfaces zero-character-overlap aliases like 辉达 / NVDA / NVIDIA
+  //    that connect to the same rare neighbors such as CUDA, Blackwell, Jensen Huang)
+  const relEdges = await store.query<{ source_id: string; target_id: string }>(
+    `SELECT DISTINCT source_id, target_id FROM relations WHERE tx_to IS NULL AND type <> 'co_occurs'`,
+  ).catch(() => []);
+  if (relEdges.length > 0) {
+    const neighbors = new Map<string, Set<string>>();
+    const addEdge = (u: string, v: string) => {
+      if (u === v || !byId.has(u) || !byId.has(v)) return;
+      let set = neighbors.get(u);
+      if (!set) {
+        set = new Set<string>();
+        neighbors.set(u, set);
+      }
+      set.add(v);
+    };
+    for (const edge of relEdges) {
+      addEdge(edge.source_id, edge.target_id);
+      addEdge(edge.target_id, edge.source_id);
+    }
+    // Invert through low-degree (rare) neighbors only (degree 2..25) so global hubs never pair unrelated entities
+    const pairShared = new Map<string, { a: string; b: string; shared: string[] }>();
+    for (const [nbId, adj] of neighbors) {
+      if (adj.size < 2 || adj.size > 25) continue;
+      const members = [...adj].filter((id) => {
+        const ent = byId.get(id);
+        return ent && ent.type !== 'concept' && ent.type !== 'other';
+      });
+      for (let i = 0; i < members.length; i++) {
+        for (let j = i + 1; j < members.length; j++) {
+          const [x, y] = members[i] < members[j] ? [members[i], members[j]] : [members[j], members[i]];
+          const entX = byId.get(x)!;
+          const entY = byId.get(y)!;
+          if (!typesCompatible(entX.type, entY.type) || !inFocus(entX, entY)) continue;
+          const pk = `${x}\u0000${y}`;
+          let bucket = pairShared.get(pk);
+          if (!bucket) {
+            bucket = { a: x, b: y, shared: [] };
+            pairShared.set(pk, bucket);
+          }
+          bucket.shared.push(nbId);
+        }
+      }
+    }
+    for (const item of pairShared.values()) {
+      if (item.shared.length < 2) continue;
+      const degA = neighbors.get(item.a)?.size ?? 0;
+      const degB = neighbors.get(item.b)?.size ?? 0;
+      const union = degA + degB - item.shared.length;
+      const jaccard = union > 0 ? item.shared.length / union : 0;
+      if (item.shared.length >= 3 || jaccard >= 0.3) {
+        const sharedNames = item.shared
+          .slice(0, 4)
+          .map((id) => byId.get(id)?.name ?? id)
+          .join('、');
+        const score = Number(Math.min(0.9, 0.76 + jaccard * 0.14).toFixed(3));
+        propose(byId.get(item.a)!, byId.get(item.b)!, score, `共享 ${item.shared.length} 个稀有图谱邻居（${sharedNames}）`);
       }
     }
   }

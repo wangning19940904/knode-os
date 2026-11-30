@@ -3,9 +3,11 @@ import { dateEnd, dateStart } from '../store/dates.js';
 import { Store } from '../store/db.js';
 import { ScopeWriter } from '../lineage/writer.js';
 import { ChatMessage, LlmClient } from '../llm/client.js';
+import { stripChunkContext } from '../ingest/chunker.js';
 import { claimMeasure, isCorrectionStatement } from './claim-state.js';
 import { findLinks, LinkCandidate, tier0Known } from './concepts.js';
 import { documentContext } from './identity.js';
+import { isGenericSelfReference } from './normalize.js';
 import { builtinOntology, Ontology } from './ontology.js';
 import {
   CLAIM_STATUS,
@@ -31,6 +33,123 @@ import {
  * call, so a long document read in segments gets them once per segment.
  */
 export const EXTRACT_CAPS = { entities: 25, relations: 30, claims: 25 } as const;
+
+export { isGenericSelfReference };
+
+function pickDocumentSubject(
+  entities: readonly ExtractedEntity[],
+  explicitSubject?: { name: string; type: string } | null,
+  pageTitle?: string | null,
+): { name: string; type: string } | null {
+  if (explicitSubject?.name && !isGenericSelfReference(explicitSubject.name)) {
+    return { name: explicitSubject.name.trim(), type: explicitSubject.type || 'organization' };
+  }
+  const nonGenericOrgs = entities.filter(
+    (entity) => !isGenericSelfReference(entity.name) && entity.type === 'organization',
+  );
+  if (pageTitle && nonGenericOrgs.length > 0) {
+    const titleLower = pageTitle.normalize('NFKC').toLowerCase();
+    const titleMatch = nonGenericOrgs.find((entity) => {
+      const candidates = [entity.name, ...(entity.aliases ?? [])]
+        .map((val) => val.normalize('NFKC').trim().toLowerCase())
+        .filter((val) => val.length >= 2 && !isGenericSelfReference(val));
+      return candidates.some((cand) => titleLower.includes(cand));
+    });
+    if (titleMatch) return { name: titleMatch.name, type: titleMatch.type };
+  }
+  if (nonGenericOrgs.length === 1) {
+    return { name: nonGenericOrgs[0].name, type: nonGenericOrgs[0].type };
+  }
+  return null;
+}
+
+/**
+ * Resolve generic self-references ("本行", "本公司", "the Company") onto the
+ * document's concrete subject (or drop them when no single subject applies),
+ * and strip generic self-references from every entity's aliases so unrelated
+ * documents never collide on them.
+ */
+export function rewriteGenericReferences(
+  extracted: { entities: ExtractedEntity[]; relations: ExtractedRelation[]; claims: ExtractedClaim[]; subject?: { name: string; type: string } | null },
+  opts: { docSubject?: { name: string; type: string } | null; pageTitle?: string | null } = {},
+): { entities: ExtractedEntity[]; relations: ExtractedRelation[]; claims: ExtractedClaim[]; subject?: { name: string; type: string } | null } {
+  const target = pickDocumentSubject(extracted.entities, opts.docSubject ?? extracted.subject ?? null, opts.pageTitle);
+  const genericNames = new Set<string>();
+  const collectedAliases: string[] = [];
+  const cleanEntities: ExtractedEntity[] = [];
+
+  for (const entity of extracted.entities) {
+    const cleanedAliases = (entity.aliases ?? [])
+      .map((alias) => alias.trim())
+      .filter((alias) => alias.length > 0 && !isGenericSelfReference(alias));
+    if (isGenericSelfReference(entity.name)) {
+      genericNames.add(entity.name.trim().toLowerCase());
+      for (const alias of cleanedAliases) collectedAliases.push(alias);
+      continue;
+    }
+    cleanEntities.push({
+      ...entity,
+      aliases: cleanedAliases,
+      sameAs: entity.sameAs && !isGenericSelfReference(entity.sameAs) ? entity.sameAs : null,
+    });
+  }
+
+  if (target && collectedAliases.length > 0) {
+    const existing = cleanEntities.find((entity) => entity.name.toLowerCase() === target.name.toLowerCase());
+    if (existing) {
+      const seen = new Set([existing.name.toLowerCase(), ...(existing.aliases ?? []).map((a) => a.toLowerCase())]);
+      for (const alias of collectedAliases) {
+        if (!seen.has(alias.toLowerCase())) {
+          seen.add(alias.toLowerCase());
+          existing.aliases = [...(existing.aliases ?? []), alias];
+        }
+      }
+    } else {
+      cleanEntities.push({
+        name: target.name,
+        type: target.type,
+        aliases: [...new Set(collectedAliases)],
+      });
+    }
+  }
+
+  const rewriteName = (raw: string): string | null => {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (genericNames.has(trimmed.toLowerCase()) || isGenericSelfReference(trimmed)) {
+      return target ? target.name : null;
+    }
+    return trimmed;
+  };
+
+  const cleanRelations: ExtractedRelation[] = [];
+  for (const rel of extracted.relations) {
+    const source = rewriteName(rel.source);
+    const targetName = rewriteName(rel.target);
+    if (!source || !targetName || source.toLowerCase() === targetName.toLowerCase()) continue;
+    cleanRelations.push({ ...rel, source, target: targetName });
+  }
+
+  const cleanClaims: ExtractedClaim[] = [];
+  for (const claim of extracted.claims) {
+    const subject = rewriteName(claim.subject);
+    if (!subject) continue;
+    const object = claim.object ? rewriteName(claim.object) : claim.object;
+    cleanClaims.push({ ...claim, subject, ...(claim.object ? { object } : {}) });
+  }
+
+  const cleanSubject =
+    extracted.subject && isGenericSelfReference(extracted.subject.name)
+      ? target
+      : extracted.subject;
+
+  return {
+    entities: cleanEntities,
+    relations: cleanRelations,
+    claims: cleanClaims,
+    ...(extracted.subject !== undefined ? { subject: cleanSubject ?? null } : {}),
+  };
+}
 
 /** The closed claim vocabulary as the prompt lists it (system types left out). */
 function claimTypeLines(): string {
@@ -86,7 +205,8 @@ ${vocab.relationTypes}
 Rules:
 - Only entities that matter to the text; at most ${EXTRACT_CAPS.entities} entities and ${EXTRACT_CAPS.relations} relations.
 - Names short and canonical ("PostgreSQL", not "the PostgreSQL database"); other spellings, former names, abbreviations and tickers in aliases.
-- Never extract a generic reference (公司, 本公司, 我们, 作者, "the company", "the author") as an entity: put what it says under the entity it refers to when the text makes that clear.
+- For well-known entities or entities referred to by ticker, abbreviation, or bilingual/regional name (e.g. "英伟达" / "辉达" / "NVIDIA" / "NVDA", "台积电" / "TSMC"), include the unambiguous standard bilingual canonical name and ticker in aliases.
+- Never extract a generic self-reference (公司, 本公司, 本行, 本集团, 发行人, 我们, 作者, "the company", "the bank", "the group", "the registrant", "the author", "we") as an entity or as an alias: put what it says under the concrete entity it refers to when the text makes that clear.
 - description: one sentence on what the entity is in general, not what this document says about it ("宁德时代是全球最大的动力电池制造商", not "宁德时代本周涨停"); in the document's language; empty when the text does not tell.
 - sameAs: when an entity is one of the "Known entities" under another spelling, keep your spelling as name and put the known name in sameAs; else null.`;
   const subjectRule = askSubject
@@ -372,7 +492,7 @@ export function parseExtractReply(result: RawExtractReply, request: Pick<Extract
       ? { name: sub.name.trim(), type: typeof sub.type === 'string' && sub.type.trim() ? sub.type.trim() : 'other' }
       : null;
   }
-  return out;
+  return rewriteGenericReferences(out);
 }
 
 /** Chunk mentions an entity gets in each segment it was extracted from. */
@@ -389,10 +509,16 @@ export function chunksBySegment(text: string, chunks: ChunkRef[], ranges: { star
   const out = new Map<number, ChunkRef[]>();
   let cursor = 0;
   for (const c of chunks) {
-    const probe = c.content.slice(0, 120);
+    const body = stripChunkContext(c.content);
+    const probe = body.slice(0, 120);
     if (!probe) continue;
     let at = text.indexOf(probe, cursor);
     if (at === -1) at = text.indexOf(probe);
+    if (at === -1 && body.length > 40) {
+      const tail = body.slice(-Math.min(120, body.length));
+      at = text.indexOf(tail, cursor);
+      if (at === -1) at = text.indexOf(tail);
+    }
     if (at === -1) continue;
     cursor = at + 1;
     const seg = ranges.findIndex((r) => at >= r.start && at < r.end);
@@ -418,8 +544,15 @@ export async function applyExtraction(
   relations: ExtractedRelation[],
   claims: ExtractedClaim[] = [],
   extractor = 'tier1.llm',
-  opts: { docDate?: string | null; segments?: { text: string; ranges: { start: number; end: number }[] } } = {},
+  opts: { docDate?: string | null; segments?: { text: string; ranges: { start: number; end: number }[] }; docSubject?: { name: string; type: string } | null } = {},
 ): Promise<{ entities: number; relations: number; claims: number; entityIds: string[]; claimIds: string[] }> {
+  const cleaned = rewriteGenericReferences(
+    { entities, relations, claims },
+    { docSubject: opts.docSubject ?? null, pageTitle: page.title },
+  );
+  entities = cleaned.entities;
+  relations = cleaned.relations;
+  claims = cleaned.claims;
   const ref = opts.docDate ?? null;
   const idByName = new Map<string, string>();
   // every entity this extraction wrote evidence for, relation endpoints

@@ -134,7 +134,7 @@ export async function applyTier1Scope(
   store: Store,
   doc: { path: string; sha256: string },
   page: PageContext,
-  extracted: { entities: ExtractedEntity[]; relations: ExtractedRelation[]; claims?: ExtractedClaim[] },
+  extracted: { entities: ExtractedEntity[]; relations: ExtractedRelation[]; claims?: ExtractedClaim[]; subject?: { name: string; type: string } | null },
   opts: {
     model: string;
     actor?: string;
@@ -177,6 +177,7 @@ export async function applyTier1Scope(
         g = await applyExtraction(w, page, extracted.entities, extracted.relations, extracted.claims ?? [], `tier1.llm:${opts.model}`, {
           docDate: opts.docDate ?? null,
           segments: opts.segments,
+          docSubject: extracted.subject ?? null,
         });
         // here rather than after COMMIT: a re-index waiting on the lock queues
         // its new text once this commits, and a later dequeue would take that away
@@ -516,9 +517,10 @@ export async function finishPlan(store: Store, plan: DocPlan, fallbackModel: str
     return { kind: 'failed' };
   }
   const single = plan.segments.length === 1;
+  const leadSubject = plan.results[0]?.status === 'done' ? plan.results[0].subject ?? null : null;
   const merged = single
-    ? { entities: ok[0].entities, relations: ok[0].relations, claims: ok[0].claims ?? [] }
-    : mergeSegmentResults(ok.map((r) => ({ index: r.i, entities: r.entities, relations: r.relations, claims: r.claims ?? [] })));
+    ? { entities: ok[0].entities, relations: ok[0].relations, claims: ok[0].claims ?? [], subject: leadSubject }
+    : { ...mergeSegmentResults(ok.map((r) => ({ index: r.i, entities: r.entities, relations: r.relations, claims: r.claims ?? [] }))), subject: leadSubject };
   const model = [...ok].sort((a, b) => a.extractedAt.localeCompare(b.extractedAt)).pop()?.model ?? fallbackModel;
   updateSidecarPart(store.dataDir, row.path, 'tier1', () => ({
     status: 'done',

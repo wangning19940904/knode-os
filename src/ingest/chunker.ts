@@ -113,6 +113,12 @@ function buildContextHeader(
   return parts.length > 0 ? `[${parts.join(' | ')}]` : '';
 }
 
+/** Strip the single-line `[title | date | section]` header prepended by contextual chunking. */
+export function stripChunkContext(content: string): string {
+  const match = /^\[[^\n]+\]\n/.exec(content);
+  return match ? content.slice(match[0].length) : content;
+}
+
 /**
  * Split a document into chunks using LangChain's RecursiveCharacterTextSplitter.
  * Markdown files use the markdown-aware separator set so headings stay intact;

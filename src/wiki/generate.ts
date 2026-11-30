@@ -4,6 +4,7 @@ import { appendLog } from '../fs/datadir.js';
 import { createEmbeddingProvider, EmbeddingProvider } from '../ingest/embeddings.js';
 import { LlmClient } from '../llm/client.js';
 import { Store } from '../store/db.js';
+import { ensureCommunityPages } from './communities.js';
 import { ensureCorpusPages } from './corpus.js';
 import { ensureNavigation } from './navigation.js';
 import { ensureEntitiesIndex, ensureEntityStubs, ensureSourceSummaries, ensureSourcesIndex, PagesContext, reconcileViews } from './pages.js';
@@ -51,6 +52,7 @@ export async function generateWiki(
   created.push(...await ensureSourceSummaries(ctx, { limit: opts.limit ?? 20, actor: 'wiki', onProgress: progress }));
   created.push(...await ensureEntityStubs(ctx, { actor: 'wiki' }));
   created.push(...await ensureCorpusPages(ctx, { actor: 'wiki' }));
+  created.push(...await ensureCommunityPages(ctx, { actor: 'wiki' }));
   await ensureSourcesIndex(ctx, { actor: 'wiki' });
   const rec = await reconcileViews(ctx, { actor: 'wiki', llm: true, onProgress: progress });
   // after the pages are in their current form: the index lists what each one now holds

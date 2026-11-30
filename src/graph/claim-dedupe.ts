@@ -854,6 +854,10 @@ function statementBigramJaccard(left: string, right: string): number {
   return union > 0 ? overlap / union : 0;
 }
 
+function rawDigitSignature(statement: string): string {
+  return (statement.normalize('NFKC').match(/\d+(?:\.\d+)?/g) ?? []).join('|');
+}
+
 export async function auditDuplicateClaims(
   /** `judge`: where the judge calls go (src/work/judge.ts); absent, the Judge route `llm`, one call at a time. */
   ctx: { store: Store; embedder: EmbeddingProvider; config: KnodeConfig; llm?: LlmClient; judge?: JudgeRunner },
@@ -1125,15 +1129,18 @@ export async function auditDuplicateClaims(
       const na = numbersIn(a);
       const nb = numbersIn(b);
       const numbersMatch = (na.length === 0 && nb.length === 0) || (na.length > 0 && nb.length > 0 && numbersWithin(na, nb) && numbersWithin(nb, na));
+      const digitsMatch = rawDigitSignature(a.statement) === rawDigitSignature(b.statement);
       // Mem0-style deterministic write-time consolidation: ultra-high cosine with identical polarity, kind, status and numbers merges without burning a judge call
       if (
+        realVectors &&
         opts.stateRules !== false &&
         Math.max(pair.similarity, pair.cosine) >= 0.96 &&
         statementBigramJaccard(a.statement, b.statement) >= 0.65 &&
         a.kind === b.kind &&
         a.status === b.status &&
         negatedIn(a) === negatedIn(b) &&
-        numbersMatch
+        numbersMatch &&
+        digitsMatch
       ) {
         outcomes.push({ pair, verdict: { relation: 'same', keep: null, confidence: 0.98, reason: '语义极高相似且数值/否定一致', model: 'rule' } });
         stats.identical++;

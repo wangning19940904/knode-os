@@ -4,7 +4,7 @@ import { CONFIG_FILE, loadConfig, ReviewResolution } from '../config.js';
 import { Queryable } from '../store/migrations.js';
 import { EntityCorrections, refusedKeys, refuses } from './corrections.js';
 import { codeOf, codesKey, codesOf, MentionContext, namesakeFor, namesakeName, NamesakeRule } from './identity.js';
-import { entityKeys, mentionKeys, nameKey, typesCompatible } from './normalize.js';
+import { entityKeys, isGenericSelfReference, mentionKeys, nameKey, typesCompatible } from './normalize.js';
 import { slugify } from './store.js';
 
 /**
@@ -154,8 +154,8 @@ async function answersToCode(q: Queryable, id: string, codeKeys: string[]): Prom
 }
 
 async function byKeys(q: Queryable, keys: Set<string>, type: string | undefined, mode: ReviewResolution, refusing?: (id: string) => boolean, mention?: string): Promise<CandidateRow | null> {
-  if (keys.size === 0) return null;
-  const list = [...keys];
+  const list = [...keys].filter((key) => !isGenericSelfReference(key));
+  if (list.length === 0) return null;
   const ph = list.map((_, i) => `$${i + 1}`).join(',');
   // 'exact' mode ignores the suffix-stripped keys the audit keeps for itself
   const kindCond = mode === 'suffix' ? '' : " AND k.kind = 'exact'";
