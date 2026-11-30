@@ -52,6 +52,35 @@ export function termGrams(term: string): string[] {
   return [...grams];
 }
 
+/** The runs `match_grams` reads a text by, as its SQL has them (migration v18): a CJK run, or a run of [a-z0-9_.$-], of two or more. */
+const GRAM_RUN = /[一-鿿㐀-䶿]{2,}|[a-z0-9_.$-]{2,}/g;
+
+/**
+ * The grams every text containing `phrase` holds, for a phrase of several runs
+ * ("hain celestial group", "西安银行a股可转换公司债券", "asc 350-40"): the grams of
+ * each of its runs — the bigrams of a CJK run, the trigrams of a longer Latin
+ * one, a two-letter run itself. `termGrams` serves a term that is one run and
+ * nothing else; a name with a space, a bracket or two scripts has none there,
+ * and a lookup of it used to read every row.
+ *
+ * Why they are necessary: a text that contains the phrase contains each of its
+ * runs, inside a run of the text's own of the same class (the two classes share
+ * no character, so a run of the phrase never straddles two of the text's), and
+ * `match_grams` indexes every bigram of a CJK run and every bigram and trigram
+ * of a Latin one. So the index narrows and the text still decides, exactly as
+ * for a term. `phrase` is taken as given, the string the text is compared with:
+ * lowercase it first, as that comparison does. Empty when no run of it is two
+ * characters long ("a股", "5%"), which no index serves.
+ */
+export function phraseGrams(phrase: string): string[] {
+  const grams = new Set<string>();
+  for (const run of phrase.match(GRAM_RUN) ?? []) {
+    const n = run.charCodeAt(0) < 128 ? Math.min(3, run.length) : 2;
+    for (let i = 0; i + n <= run.length; i++) grams.add(run.slice(i, i + n));
+  }
+  return [...grams];
+}
+
 function lexeme(gram: string): string {
   return `'${gram.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`;
 }

@@ -118,7 +118,7 @@ function grepArm(id: 'agent-grep' | 'agent-grep-catalog', label: string, catalog
     async answer(task, prompt, env: SystemEnv) {
       await env.quota.wait();
       // a fresh copy per question: nothing one session leaves behind reaches the next
-      const copy = isolatedCopy(env.staged.dir, 'corpus');
+      const copy = await isolatedCopy(env.staged.dir, 'corpus');
       // a repository is the session's working tree, as it is for a coding agent (docs/design/37 §3)
       const repo = catalog ? null : stagedRepository(env.staged);
       // the catalog of the documents staged now: an update batch's among them once it is applied

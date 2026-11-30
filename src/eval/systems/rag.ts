@@ -187,7 +187,7 @@ export function agentRag(): SystemUnderTest {
       if (!indexes.has(env.workDir)) await buildIndex(env);
       const host = await searchHost(env);
       await env.quota.wait();
-      const copy = isolatedCopy(env.staged.dir, 'corpus');
+      const copy = await isolatedCopy(env.staged.dir, 'corpus');
       try {
         const r = await runAgent({
           cwd: copy.dir,

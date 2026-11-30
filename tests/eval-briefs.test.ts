@@ -30,6 +30,8 @@ const VARIANT_HAS = {
   'agent-grep-catalog': 'The current directory holds the source documents. CATALOG.md lists every document, one per line, with its path, title and date (taken from the collection\'s metadata).',
   // C's folder; instead of "start from the index, find your way, check in the sources": answer from a page that states the fact and its source
   'agent-knode-wiki-first': 'The current directory holds a wiki compiled from the documents (wiki/, generated pages; wiki/sources/ holds one summary per document; wiki/index.md lists every page) and the source documents themselves (raw/docs/). Where a page states a fact and the document it comes from, you may answer from the page and cite the page by its path; open the sources for what the pages leave out. Cite source documents by their paths under raw/docs/.',
+  // D's sentence with one tool more at the end of the list; its guide gains the line for that tool (tests/eval-table-arm.test.ts)
+  'agent-knode-tables': HAS['agent-knode-full'].replace('knode_survey.', 'knode_survey, knode_table.'),
 } as const;
 
 describe('the ladder\'s briefs', () => {
@@ -54,15 +56,20 @@ describe('the ladder\'s briefs', () => {
     expect(briefs['agent-knode-wiki-sources'].guide).toBeUndefined();
   });
 
-  it('have two variants, each the skeleton with one arm\'s sentence changed', () => {
+  it('have three variants, each the skeleton with one arm\'s sentence changed', () => {
     const variants = variantBriefs();
     expect(Object.keys(variants)).toEqual([...VARIANT_ARMS]);
     for (const arm of VARIANT_ARMS) {
       expect(variants[arm].has, arm).toBe(VARIANT_HAS[arm]);
-      expect(variants[arm].text, arm).toBe(SKELETON.replace('<HAS>', VARIANT_HAS[arm]));
+      // a variant of arm D keeps a guide after the skeleton, as arm D does
+      const rest = variants[arm].guide ? `\n\n${variants[arm].guide}` : '';
+      expect(variants[arm].text, arm).toBe(SKELETON.replace('<HAS>', VARIANT_HAS[arm]) + rest);
     }
     expect(variants['agent-grep-catalog'].of).toBe('agent-grep');
     expect(variants['agent-knode-wiki-first'].of).toBe('agent-knode-wiki-sources');
+    expect(variants['agent-knode-tables'].of).toBe('agent-knode-full');
+    expect(variants['agent-grep-catalog'].guide).toBeUndefined();
+    expect(variants['agent-knode-wiki-first'].guide).toBeUndefined();
     // the catalog arm adds one sentence to arm A's
     expect(VARIANT_HAS['agent-grep-catalog'].startsWith(`${HAS['agent-grep']} `)).toBe(true);
     // the wiki-first arm names arm C's folder the same way and differs in how it may use the pages alone

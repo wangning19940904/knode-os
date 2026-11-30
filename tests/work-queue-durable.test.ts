@@ -342,6 +342,33 @@ describe('a run against serve\'s durable queue', () => {
     await s.close();
   });
 
+  it('holds the process open while a piece waits, so a process with nothing else open does not exit before sending it', async () => {
+    // `eval score --remote` holds no server, tool host or slot of its own: a child process that only publishes, as it does
+    const s = await startServe(newRoot());
+    const script = path.join(tmp, 'publish-only.mts');
+    fs.writeFileSync(script, `
+import { RemoteEval } from ${JSON.stringify(path.resolve('src/eval/remote.js'))};
+const remote = await RemoteEval.connect({ serveUrl: process.env.SERVE_URL, token: process.env.SERVE_TOKEN, run: 'publish-only', scope: process.env.SCOPE, waitMinutes: 0 });
+process.on('beforeExit', () => console.log('exited with the piece unsent'));
+const p = await remote.publish({ kind: 'eval-call', eligible: 'any', label: 'answer', agent: { family: 'codex', model: 'gpt-test', effort: null, speed: null }, prompt: 'nobody takes this', schema: null, timeoutMs: 60_000 }, async () => 'here', { system: 'closed-book', task: 'q' });
+console.log('settled', JSON.stringify(p).slice(0, 80));
+`);
+    const { spawn } = await import('node:child_process');
+    const child = spawn(path.resolve('node_modules/.bin/tsx'), [script], { env: { ...process.env, SERVE_URL: s.url, SERVE_TOKEN: TOKEN, SCOPE: path.join(tmp, 'runs', 'publish-only') } });
+    let out = '';
+    child.stdout.on('data', (d) => (out += d));
+    child.stderr.on('data', (d) => (out += d));
+    const exited = new Promise<number | null>((resolve) => child.on('exit', (code) => resolve(code)));
+    // the piece reaches serve, and the process is still there waiting for it
+    await until(() => (s.hits.tasks ?? 0) >= 1 || child.exitCode !== null, 20_000);
+    await sleep(1_500);
+    expect({ alive: child.exitCode === null, out: out.trim() }).toEqual({ alive: true, out: '' });
+    expect(s.hits.tasks ?? 0).toBeGreaterThanOrEqual(1);
+    child.kill();
+    await exited;
+    await s.close();
+  }, 60_000);
+
   it('carries on across a restart of serve while it waits, each piece done once, and the old lease\'s answer refused', async () => {
     const root = newRoot();
     let s = await startServe(root);

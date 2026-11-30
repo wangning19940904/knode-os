@@ -161,9 +161,11 @@ function isEvalSchema(schema: string): boolean {
  * index in place, so the new run must not share the old one's. The target is
  * created by the store's own migrations, then filled table by table (parents
  * before children, sequences set after). Throws — and the run builds afresh —
- * when the source is gone or its tables differ from what this code creates.
+ * when the source is gone, holds a table this code does not create, or its
+ * tables' columns are not this code's. A build made before a migration that
+ * only added tables is still that build: its clone gets them empty (`added`).
  */
-export async function cloneSchema(cfg: DatabaseConfig, from: string, ws: string, dimensions: number): Promise<{ schema: string; tables: number; rows: number }> {
+export async function cloneSchema(cfg: DatabaseConfig, from: string, ws: string, dimensions: number): Promise<{ schema: string; tables: number; rows: number; added?: string[] }> {
   const to = evalSchema(ws, cfg);
   if (!isEvalSchema(from) || !isEvalSchema(to)) throw new Error(`not evaluation schemas: ${from} → ${to}`);
   if (from === to) throw new Error(`the reused build's schema ${from} is this workspace's own`);
@@ -183,11 +185,13 @@ export async function cloneSchema(cfg: DatabaseConfig, from: string, ws: string,
        WHERE n.nspname = $1 AND c.relkind IN ('r', 'p') AND NOT c.relispartition ORDER BY 1`, [schema],
     )).rows.map((r) => r.name);
     const [mine, theirs] = [await tablesOf(to), await tablesOf(from)];
-    if (mine.join() !== theirs.join()) {
-      const missing = theirs.filter((t) => !mine.includes(t));
-      const extra = mine.filter((t) => !theirs.includes(t));
-      throw new Error(`the reused build's tables differ from this version's (${[...missing.map((t) => `only there: ${t}`), ...extra.map((t) => `only here: ${t}`)].join(', ')})`);
-    }
+    // a table only the reused build has is one this code no longer knows how to read: refused. A table only this
+    // code has is one a later migration added (the build was made before it): it stays empty here, and the copied
+    // `meta` keeps the build's own schema version, so the store's migrations run from there when the clone is opened
+    // and finish what they add. A migration that changed a table the build has fails the copy below, and is refused too.
+    const missing = theirs.filter((t) => !mine.includes(t));
+    if (missing.length) throw new Error(`the reused build's tables differ from this version's (${missing.map((t) => `only there: ${t}`).join(', ')})`);
+    const added = mine.filter((t) => !theirs.includes(t));
     // parents first; a table that refers to itself is filled in one statement, which its own checks wait for
     const edges = (await client.query<{ child: string; parent: string }>(
       `SELECT c.relname AS child, p.relname AS parent FROM pg_constraint k
@@ -208,6 +212,7 @@ export async function cloneSchema(cfg: DatabaseConfig, from: string, ws: string,
     await client.query('BEGIN');
     await client.query(`TRUNCATE ${mine.map((t) => `${quoteIdent(to)}.${quoteIdent(t)}`).join(', ')}`);
     for (const t of order) {
+      if (added.includes(t)) continue;
       const cols = (await client.query<{ name: string; identity: string }>(
         `SELECT a.attname AS name, a.attidentity AS identity FROM pg_attribute a
          WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' ORDER BY a.attnum`,
@@ -224,7 +229,7 @@ export async function cloneSchema(cfg: DatabaseConfig, from: string, ws: string,
     }
     await client.query(`COMMENT ON SCHEMA ${quoteIdent(to)} IS ${pg.escapeLiteral(SCHEMA_COMMENT + path.resolve(ws))}`);
     await client.query('COMMIT');
-    return { schema: to, tables: order.length, rows };
+    return { schema: to, tables: order.length - added.length, rows, ...(added.length ? { added } : {}) };
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
     throw err;

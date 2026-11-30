@@ -181,7 +181,8 @@ describe('the variant arms', () => {
       expect(arm, p.slice(0, 200)).toBeDefined();
       byArm.set(arm!, (byArm.get(arm!) ?? 0) + 1);
     }
-    for (const arm of VARIANT_ARMS) expect(byArm.get(arm), arm).toBe(store.allAnswers().filter((a) => a.system === arm).length);
+    // the two arms this run named (the third variant, agent-knode-tables, has its own test)
+    for (const arm of ['agent-knode-wiki-first', 'agent-grep-catalog'] as const) expect(byArm.get(arm), arm).toBe(store.allAnswers().filter((a) => a.system === arm).length);
 
     // each session's folder
     const sessions = fs.readFileSync(cwdLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { prompt: string; files: string[]; catalog: string | null });

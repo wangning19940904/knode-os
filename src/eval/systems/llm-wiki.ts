@@ -153,7 +153,7 @@ export function llmWiki(): SystemUnderTest {
     },
     async answer(task, prompt, env) {
       await env.quota.wait();
-      const copy = isolatedCopy(wikiDir(env), 'wiki');
+      const copy = await isolatedCopy(wikiDir(env), 'wiki');
       try {
         const r = await runAgent({
           cwd: copy.dir,
@@ -228,12 +228,13 @@ export const WIKI_SOURCES_BRIEF = (wiki: string, raw: string) => AGENT_BRIEF(WIK
  * beside it: `<root>/kb/<wikiAs>` and `<root>/kb/<rawAs>`, as the wiki's own
  * links expect them.
  */
-export function wikiWithSources(wiki: string, sources: string, wikiAs: string, rawAs: string): { dir: string; cleanup: () => void } {
-  const { root, cleanup } = evalTempDir('ro');
+export async function wikiWithSources(wiki: string, sources: string, wikiAs: string, rawAs: string): Promise<{ dir: string; cleanup: () => void }> {
+  const { root, cleanupLater } = evalTempDir('ro');
   const dir = path.join(root, 'kb');
-  fs.cpSync(wiki, path.join(dir, wikiAs), { recursive: true });
-  fs.cpSync(sources, path.join(dir, rawAs), { recursive: true });
-  return { dir, cleanup };
+  // off the event loop, as isolatedCopy (src/eval/agent.ts)
+  await fs.promises.cp(wiki, path.join(dir, wikiAs), { recursive: true });
+  await fs.promises.cp(sources, path.join(dir, rawAs), { recursive: true });
+  return { dir, cleanup: cleanupLater };
 }
 
 /**
@@ -249,7 +250,7 @@ export function llmWikiSources(): SystemUnderTest {
     label: 'LLM Wiki as a navigation layer, Codex agent reading it and the sources',
     async answer(task, prompt, env) {
       await env.quota.wait();
-      const copy = wikiWithSources(wikiDir(env), env.staged.dir, 'wiki', 'raw');
+      const copy = await wikiWithSources(wikiDir(env), env.staged.dir, 'wiki', 'raw');
       try {
         const r = await runAgent({
           cwd: copy.dir,

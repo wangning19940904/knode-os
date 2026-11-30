@@ -146,7 +146,7 @@ export function agentGrepNotes(): SystemUnderTest {
     sequential: true,
     async answer(task, prompt, env: SystemEnv) {
       await env.quota.wait();
-      const copy = isolatedCopy(env.staged.dir, 'corpus');
+      const copy = await isolatedCopy(env.staged.dir, 'corpus');
       const name = fs.existsSync(path.join(copy.dir, NOTES_FILE)) ? '_agent_notes.md' : NOTES_FILE;
       const notesPath = path.join(copy.dir, name);
       const before = readNotes(env.workDir);

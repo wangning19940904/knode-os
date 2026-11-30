@@ -18,7 +18,7 @@ process.stdin.on('data', (d) => (prompt += d));
  * knode's tools over HTTP, as Codex reaches the run's tool host (`mcp_servers.knode.url`, the bearer token in the
  * env var `bearer_token_env_var` names): the calls the trace shows are made for real, and one that fails fails the
  * session. FAKE_CODEX_MCP_LOG, when set, receives a line per call; FAKE_CODEX_TOOLS_LOG a line per session listing the
- * tools the server offered it.
+ * tools the server offered it; FAKE_CODEX_TABLE_LOG what each knode_table call returned.
  */
 async function callTools(calls, emit) {
   const config = (key) => /^[^=]+=(.*)$/.exec(args.find((a) => a.startsWith(`mcp_servers.knode.${key}=`)) ?? '')?.[1];
@@ -37,6 +37,8 @@ async function callTools(calls, emit) {
       // the call as Codex reports it once it finished: what it returned (docs/design/33 D7)
       emit({ type: 'item.completed', item: { id: `mcp_${i}`, type: 'mcp_tool_call', server: 'knode', tool, arguments: input, status: 'completed', result: { content: r.content }, error: null } });
       if (process.env.FAKE_CODEX_MCP_LOG) fs.appendFileSync(process.env.FAKE_CODEX_MCP_LOG, `${tool} ${String(r.content?.[0]?.text ?? '').length}\n`);
+      // what knode_table returned (agent-knode-tables), a JSON line per call
+      if (tool === 'knode_table' && process.env.FAKE_CODEX_TABLE_LOG) fs.appendFileSync(process.env.FAKE_CODEX_TABLE_LOG, `${JSON.stringify(String(r.content?.[0]?.text ?? ''))}\n`);
     }
   } finally {
     await client.close();
@@ -50,6 +52,7 @@ async function callTools(calls, emit) {
 function mcpCalls() {
   const enabled = JSON.parse(/^[^=]+=(.*)$/.exec(args.find((a) => a.startsWith('mcp_servers.knode.enabled_tools=')) ?? '')?.[1] ?? 'null');
   if (enabled?.includes('search')) return [['search', { query: '林晓 澜舟科技 岗位', k: 3 }]];
+  if (enabled?.includes('knode_table')) return [['knode_resolve', { query: '林晓的岗位' }], ['knode_table', { metrics: ['营业收入', 'net profit'], periods: ['2025', '2024'] }]];
   if (enabled && !enabled.includes('knode_read')) return [['knode_resolve', { query: '林晓的岗位' }], ['knode_search', { query: '林晓 岗位', k: 3 }]];
   return [['knode_resolve', { query: '林晓的岗位' }], ['knode_read', { path: 'raw/docs/email/2026-03-05.md' }]];
 }

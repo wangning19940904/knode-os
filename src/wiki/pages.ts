@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { KnodeConfig } from '../config.js';
-import { summaryLlmClient } from '../context.js';
+import { embeddingDeferred, KnodeConfig } from '../config.js';
+import { DeferredEmbeddings, summaryLlmClient } from '../context.js';
+import { writeVector } from '../ingest/embed-backfill.js';
 import { DataSourceRegistry } from '../datasource/registry.js';
 import { QueryResult } from '../datasource/types.js';
 import { safePath } from '../fs/files.js';
@@ -62,6 +63,58 @@ export interface PagesContext {
   summaryLlm?: LlmClient;
   embedder: EmbeddingProvider;
   datasources?: DataSourceRegistry;
+  /** When set, a written page's chunks are left without vectors for a background embedder (src/ingest/apply.ts). */
+  embeddings?: DeferredEmbeddings;
+}
+
+/** Chunks embedded in one call when a batch of pages is embedded together, and calls in flight at once. */
+const PAGE_EMBED_BATCH = 64;
+const PAGE_EMBED_CONCURRENCY = 2;
+
+/**
+ * Pages written one after another, their chunks embedded together afterwards (`pageEmbeddingBatch`): the
+ * pages are written through `ctx`, which applies each without its vectors; `wrote` names a page written; `flush`
+ * embeds every chunk of those pages' files that has no vector for the embedder's model, PAGE_EMBED_BATCH a call,
+ * and writes the vectors. Without it each page is embedded in a call of its own as it is written: on the 2026-11
+ * rebuild of real-mudabench about a quarter of a pass's wall time went to those calls, a fraction of a second each,
+ * one at a time. The vectors are the ones an inline write gives (the same texts, the same model); what changes is
+ * when they land, before the batch returns. Where the context leaves vectors to a background embedder already
+ * (`serve`'s, or `ingest.embedding: "deferred"`), nothing changes: there is nothing to flush.
+ */
+export function pageEmbeddingBatch(ctx: PagesContext): { ctx: PagesContext; wrote(pagePath: string): void; flush(): Promise<number> } {
+  if (ctx.embeddings || embeddingDeferred(ctx.config)) return { ctx, wrote: () => {}, flush: async () => 0 };
+  const files = new Set<string>();
+  return {
+    ctx: { ...ctx, embeddings: { kick() {} } },
+    wrote(pagePath) {
+      files.add(splitPagePath(pagePath).file);
+    },
+    async flush() {
+      if (files.size === 0) return 0;
+      const model = ctx.embedder.model;
+      const rows = await ctx.store.query<{ id: string; content: string }>(
+        `SELECT c.id, c.content FROM chunks c JOIN documents d ON d.id = c.document_id
+         LEFT JOIN embeddings e ON e.chunk_id = c.id AND e.model = $2
+         WHERE d.path = ANY($1::text[]) AND e.chunk_id IS NULL
+         ORDER BY d.path, c.seq`,
+        [[...files], model],
+      );
+      files.clear();
+      const slices: { id: string; content: string }[][] = [];
+      for (let i = 0; i < rows.length; i += PAGE_EMBED_BATCH) slices.push(rows.slice(i, i + PAGE_EMBED_BATCH));
+      let written = 0;
+      let next = 0;
+      // a failed call fails the batch, as a failed inline embed failed its page
+      await Promise.all(Array.from({ length: Math.min(PAGE_EMBED_CONCURRENCY, slices.length) }, async () => {
+        while (next < slices.length) {
+          const slice = slices[next++];
+          const vecs = await ctx.embedder.embed(slice.map((r) => r.content));
+          for (let i = 0; i < slice.length; i++) if (vecs[i] && (await writeVector(ctx.store, slice[i].id, model, vecs[i]))) written++;
+        }
+      }));
+      return written;
+    },
+  };
 }
 
 export interface PagePlan {
@@ -839,6 +892,11 @@ export interface RegenerateOptions {
   hint?: Record<string, unknown>;
   /** A page a model writes is written only when its render needs no model (its answer is cached), else deferred. */
   cachedOnly?: boolean;
+  /**
+   * The page's plan, made beforehand by its generator (`null`: it plans no page). The caller vouches that nothing
+   * written since would plan it differently; absent, the plan is made here.
+   */
+  plan?: PagePlan | null;
 }
 
 export async function regeneratePage(ctx: PagesContext, pagePath: string, kind: PageKind, opts: RegenerateOptions = {}): Promise<RegenerateOutcome> {
@@ -848,7 +906,7 @@ export async function regeneratePage(ctx: PagesContext, pagePath: string, kind: 
   const { store } = ctx;
   const [row] = await store.query<{ path: string; status: string; generator: string | null }>(`SELECT path, status, generator FROM pages WHERE path = $1`, [pagePath]);
 
-  const plan = await gen.plan(ctx, pagePath, opts.hint);
+  const plan = opts.plan !== undefined ? opts.plan : await gen.plan(ctx, pagePath, opts.hint);
   if (!plan) {
     if (row && row.status !== 'archived') await archivePage(ctx, pagePath, actor);
     else if (row) await archivePage(ctx, pagePath, actor);
@@ -1097,12 +1155,18 @@ export async function ensureEntityStubs(
     p.list,
   );
   const created: string[] = [];
+  // the pages' chunks embedded together once they are written (pageEmbeddingBatch)
+  const batch = pageEmbeddingBatch(ctx);
   for (const e of entities) {
     const pagePath = `wiki/entities/${e.id}.md`;
     restoreArchived(ctx.dataDir, pagePath);
-    const r = await regeneratePage(ctx, pagePath, 'entity_stub', { actor: opts.actor });
-    if (r === 'regenerated') created.push(pagePath);
+    const r = await regeneratePage(batch.ctx, pagePath, 'entity_stub', { actor: opts.actor });
+    if (r === 'regenerated') {
+      batch.wrote(pagePath);
+      created.push(pagePath);
+    }
   }
+  await batch.flush();
   if (created.length > 0) await ensureEntitiesIndex(ctx, { actor: opts.actor });
   return created;
 }

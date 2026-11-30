@@ -1,3 +1,4 @@
+import { refreshTableFacts } from '../../tables/store.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -71,6 +72,8 @@ interface KnodeState {
   pageSources: Map<string, string[]>;
   /** wiki page path → the documents a citation of it stands for (`pageCitationDocuments`). */
   pageCited: Map<string, string[]>;
+  /** The table-facts pass of the build as it stands (`ensureTableFacts`): dropped when an update batch changes its documents. */
+  tables: Promise<void> | null;
 }
 
 const states = new Map<string, KnodeState>();
@@ -142,7 +145,7 @@ function workspaceOf(env: SystemEnv): string {
 function stateFor(env: SystemEnv): KnodeState {
   let s = states.get(env.workDir);
   if (!s) {
-    s = { ws: workspaceOf(env), placement: env.evalRoot ?? null, workDir: env.workDir, ctx: null, closing: null, hosts: new Map(), pageSources: new Map(), pageCited: new Map() };
+    s = { ws: workspaceOf(env), placement: env.evalRoot ?? null, workDir: env.workDir, ctx: null, closing: null, hosts: new Map(), tables: null, pageSources: new Map(), pageCited: new Map() };
     states.set(env.workDir, s);
   }
   return s;
@@ -248,11 +251,11 @@ function open(s: KnodeState): Promise<AppContext> {
  * host of its own, so a session can call only the tools its arm has, here and
  * on a worker (serve's route passes a session's own tools only).
  */
-function toolHost(s: KnodeState, tools: string[]): Promise<ToolHost> {
-  const key = [...tools].sort().join(',');
+function toolHost(s: KnodeState, tools: string[], view?: { name: string; of: (ctx: AppContext) => AppContext }): Promise<ToolHost> {
+  const key = `${view ? `${view.name}:` : ''}${[...tools].sort().join(',')}`;
   const had = s.hosts.get(key);
   if (had) return had;
-  const starting = startToolHost(() => open(s), tools);
+  const starting = startToolHost(view ? async () => view.of(await open(s)) : () => open(s), tools);
   s.hosts.set(key, starting);
   starting.catch(() => {
     if (s.hosts.get(key) === starting) s.hosts.delete(key);
@@ -335,7 +338,7 @@ async function adoptIndex(s: KnodeState, env: SystemEnv, cfg: KnodeConfig): Prom
   const cloned = await cloneSchema(cfg.database, rec.schema, s.ws, cfg.embedding.dimensions);
   fs.writeFileSync(indexRecordFile(s), JSON.stringify({ kind, schema: cloned.schema, workspace: path.resolve(s.ws) } satisfies IndexRecord, null, 2));
   pointTo(s, { kind, schema: cloned.schema });
-  env.log(`knode: cloned schema ${rec.schema} into ${cloned.schema} (${cloned.tables} tables, ${cloned.rows} rows, ${Date.now() - t0} ms)`);
+  env.log(`knode: cloned schema ${rec.schema} into ${cloned.schema} (${cloned.tables} tables, ${cloned.rows} rows, ${Date.now() - t0} ms${cloned.added?.length ? `; made before this version added ${cloned.added.join(', ')}: left empty` : ''})`);
 }
 
 /** `raw/docs/<x>` → corpus path `<x>`; a generated page → the documents it was made from. */
@@ -817,6 +820,7 @@ export function askSystem(id: string, label: string, tuning: AskTuning): SystemU
         await drain(ctx, env);
         await reviewLikeServe(ctx, env);
         readPageSources(s);
+        s.tables = null;
       } catch (err) {
         setState(s, (e) => ({ ...e, state: 'failed', error: `update ${batch ?? ''}: ${(err instanceof Error ? err.message : String(err)).slice(0, 500)}` }));
         throw err;
@@ -895,7 +899,7 @@ export function agentKnodeWiki(): SystemUnderTest {
     async answer(task, prompt, env) {
       const s = stateFor(env);
       await env.quota.wait();
-      const copy = isolatedCopy(path.join(s.ws, 'wiki'), 'wiki');
+      const copy = await isolatedCopy(path.join(s.ws, 'wiki'), 'wiki');
       try {
         const r = await runAgent({
           cwd: copy.dir,
@@ -944,7 +948,7 @@ function wikiAndSourcesArm(id: string, label: string, has: string): SystemUnderT
       const s = stateFor(env);
       await env.quota.wait();
       // the pages cite raw/docs/<path>: the sources sit where those links point
-      const copy = wikiWithSources(path.join(s.ws, 'wiki'), env.staged.dir, 'wiki', 'raw/docs');
+      const copy = await wikiWithSources(path.join(s.ws, 'wiki'), env.staged.dir, 'wiki', 'raw/docs');
       try {
         const r = await runAgent({
           cwd: copy.dir,
@@ -995,18 +999,26 @@ export const KNODE_WIKI_SOURCES_HAS = WIKI_SOURCES_HAS('wiki/, generated pages; 
 /** `agent-knode-wiki-first`'s sentence: arm C's folder, named the same way, with leave to answer from the pages. */
 export const KNODE_WIKI_FIRST_HAS = WIKI_FIRST_HAS('wiki/, generated pages; wiki/sources/ holds one summary per document', 'raw/docs/', 'wiki/index.md');
 
-export const AGENT_KNODE_FULL_HAS = `${KNODE_WIKI_SOURCES_HAS} You also have knode's retrieval tools (on the MCP server knode) over an index built from the same documents: ${KNODE_FULL_TOOLS.join(', ')}. Their results name documents as raw/docs/<path> and pages as wiki/<page>, the paths of the current directory. A tool call counts against the budget as a command does.`;
+/** Arm D's tools and `knode_table` (docs/design/38 §5.2 item 1): the statement tables of the documents as one matrix. */
+export const KNODE_TABLE_TOOLS = [...KNODE_FULL_TOOLS, 'knode_table'];
+
+/** Arm D's sentence for a tool set: arm C's folder, and those tools beside it. */
+export const agentKnodeFullHas = (tools: readonly string[]): string => `${KNODE_WIKI_SOURCES_HAS} You also have knode's retrieval tools (on the MCP server knode) over an index built from the same documents: ${tools.join(', ')}. Their results name documents as raw/docs/<path> and pages as wiki/<page>, the paths of the current directory. A tool call counts against the budget as a command does.`;
+
+export const AGENT_KNODE_FULL_HAS = agentKnodeFullHas(KNODE_FULL_TOOLS);
+/** `agent-knode-tables`' sentence: arm D's, with `knode_table` among the tools. */
+export const AGENT_KNODE_TABLES_HAS = agentKnodeFullHas(KNODE_TABLE_TOOLS);
 
 /**
  * Arm D's tool guide: which tool answers which kind of question
  * (`questionKindGuide`), with grep and reading done in the shell, and the
  * catalog's schema for knode_query.
  */
-export function knodeFullGuide(): string {
+export function knodeFullGuide(opts: { tables?: boolean } = {}): string {
   // the catalog guide points to knode_datasources for the full list of views: arm D has no such tool, and a brief
   // naming tools an agent was not given sends it searching for them
-  const catalog = catalogGuide().replace(/; knode_datasources lists every view/, '');
-  return `${questionKindGuide({ grep: 'rg in the shell (rg -n -C3 "<string>" raw/docs wiki)', read: 'the shell (sed -n, head or cat; several files in one command)' })}
+  const catalog = catalogGuide({ tableFacts: opts.tables }).replace(/; knode_datasources lists every view/, '');
+  return `${questionKindGuide({ grep: 'rg in the shell (rg -n -C3 "<string>" raw/docs wiki)', read: 'the shell (sed -n, head or cat; several files in one command)', table: opts.tables })}
 
 ${catalog}`;
 }
@@ -1018,6 +1030,42 @@ export interface ArmDVariant {
   group: string;
   has?: string;
   after?: (ctx: AppContext, task: Task, answer: { text: string }, env: SystemEnv) => Promise<void>;
+  /** `agent-knode-tables`: the build's table facts are read (no model) before its first answer, and `knode_table` is among its tools. */
+  tables?: boolean;
+}
+
+/** In a build's `.knode/`: a line per table-facts pass that read documents (`ensureTableFacts`). */
+export const TABLE_FACTS_RECORD = 'eval-table-facts.jsonl';
+
+/** The build's context as a workspace with `extraction.tableFacts` on sees it: the same store and files, the switch alone changed. */
+function withTableFacts(ctx: AppContext): AppContext {
+  return { ...ctx, config: { ...ctx.config, extraction: { ...ctx.config.extraction, tableFacts: { ...ctx.config.extraction.tableFacts, enabled: true } } } };
+}
+
+/**
+ * The table facts of the build as it stands (src/tables/store.ts): every raw/docs document whose facts are missing
+ * or stale is parsed, without a model, into the build's own index. Once per build and again after an update batch
+ * (single-flight); a build that has them already reads nothing. The workspace's own config keeps the switch off, so
+ * the other arms' tools, pages and guides are what they were: only `agent-knode-tables`' tool host sees the facts.
+ */
+function ensureTableFacts(s: KnodeState, env: SystemEnv): Promise<void> {
+  if (s.tables) return s.tables;
+  const reading = (async () => {
+    const ctx = withTableFacts(await open(s));
+    const started = Date.now();
+    const stats = await refreshTableFacts(ctx, { actor: 'eval' });
+    const ms = Date.now() - started;
+    env.log(`knode table facts: ${stats.facts} facts from ${stats.parsed} document(s) parsed, ${stats.unchanged} unchanged, ${stats.skipped} skipped, ${ms} ms`);
+    // beside the build's own records: each pass that read something, so a run can say what its tables arm answered on
+    if (stats.parsed || stats.skipped) {
+      fs.appendFileSync(path.join(s.ws, '.knode', TABLE_FACTS_RECORD), `${JSON.stringify({ at: new Date().toISOString(), run: env.runId, ...stats, ms })}\n`);
+    }
+  })();
+  s.tables = reading;
+  reading.catch(() => {
+    if (s.tables === reading) s.tables = null;
+  });
+  return reading;
 }
 
 export function agentKnodeFull(variant?: ArmDVariant): SystemUnderTest {
@@ -1026,10 +1074,13 @@ export function agentKnodeFull(variant?: ArmDVariant): SystemUnderTest {
     ...(variant ? { group: variant.group } : {}),
     async answer(task, prompt, env) {
       const s = stateFor(env);
-      const host = await toolHost(s, KNODE_FULL_TOOLS);
+      const tools = variant?.tables ? KNODE_TABLE_TOOLS : KNODE_FULL_TOOLS;
+      if (variant?.tables) await ensureTableFacts(s, env);
+      const host = await toolHost(s, tools, variant?.tables ? { name: 'tables', of: withTableFacts } : undefined);
+      const has = variant?.tables ? AGENT_KNODE_TABLES_HAS : AGENT_KNODE_FULL_HAS;
       await env.quota.wait();
       // arm C's folder: the pages and the sources where their links point
-      const copy = wikiWithSources(path.join(s.ws, 'wiki'), env.staged.dir, 'wiki', 'raw/docs');
+      const copy = await wikiWithSources(path.join(s.ws, 'wiki'), env.staged.dir, 'wiki', 'raw/docs');
       try {
         const r = await runAgent({
           cwd: copy.dir,
@@ -1037,8 +1088,8 @@ export function agentKnodeFull(variant?: ArmDVariant): SystemUnderTest {
           model: env.models.model,
           effort: env.models.answerEffort,
           maxSteps: agentMaxSteps(),
-          prompt: `${armBrief(variant?.has ? `${AGENT_KNODE_FULL_HAS} ${variant.has}` : AGENT_KNODE_FULL_HAS, knodeFullGuide())}\n\n${prompt}`,
-          mcp: { name: 'knode', url: host.url, token: host.secret, enabledTools: KNODE_FULL_TOOLS },
+          prompt: `${armBrief(variant?.has ? `${has} ${variant.has}` : has, knodeFullGuide({ tables: variant?.tables }))}\n\n${prompt}`,
+          mcp: { name: 'knode', url: host.url, token: host.secret, enabledTools: tools },
         });
         recordAgent(env.meter, { system: id, stage: 'agent', task: task.id }, env.models.model, r);
         if (variant?.after && !r.error) await variant.after(await open(s), task, { text: r.text }, env);
@@ -1061,6 +1112,15 @@ export function agentKnodeFull(variant?: ArmDVariant): SystemUnderTest {
       }
     },
   });
+}
+
+/**
+ * Arm D with `knode_table` (docs/design/38 §5.2 item 1): the same folder, the same build and the same six tools, and
+ * one more that returns the figures of the documents' statement tables as a matrix, each cell with its unit, scale
+ * and line. `agent-knode-tables` − `agent-knode-full` is what the table facts add for an agent.
+ */
+export function agentKnodeTables(): SystemUnderTest {
+  return agentKnodeFull({ id: 'agent-knode-tables', label: 'Codex agent reading the knode wiki and the sources, with knode retrieval tools and knode_table', group: 'knode', tables: true });
 }
 
 /** A client that adds `rules` to the last user message of every call — the output contract every system answers under. */

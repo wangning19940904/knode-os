@@ -1,5 +1,5 @@
 import { armBrief, GREP_CATALOG_HAS, GREP_HAS } from './agents.js';
-import { AGENT_KNODE_FULL_HAS, KNODE_WIKI_FIRST_HAS, KNODE_WIKI_SOURCES_HAS, knodeFullGuide } from './knode.js';
+import { AGENT_KNODE_FULL_HAS, AGENT_KNODE_TABLES_HAS, KNODE_WIKI_FIRST_HAS, KNODE_WIKI_SOURCES_HAS, knodeFullGuide } from './knode.js';
 import { AGENT_RAG_HAS } from './rag.js';
 
 /**
@@ -34,10 +34,10 @@ export function ladderBriefs(): Record<LadderArm, LadderBrief> {
 
 /**
  * Arms that change one thing of a ladder arm (docs/design/38 §5.2), each run only when named: arm A with a catalog
- * of its documents, arm C with leave to answer from the pages. Their briefs are the ladder's skeleton with their
+ * of its documents, arm C with leave to answer from the pages, arm D with `knode_table`. Their briefs are the ladder's skeleton with their
  * own sentence of what they have.
  */
-export const VARIANT_ARMS = ['agent-grep-catalog', 'agent-knode-wiki-first'] as const;
+export const VARIANT_ARMS = ['agent-grep-catalog', 'agent-knode-wiki-first', 'agent-knode-tables'] as const;
 export type VariantArm = (typeof VARIANT_ARMS)[number];
 
 export interface VariantBrief {
@@ -45,13 +45,16 @@ export interface VariantBrief {
   of: LadderArm;
   changes: string;
   has: string;
+  /** The guide to its knode tools, after the skeleton (a variant of arm D only). */
+  guide?: string;
   text: string;
 }
 
 export function variantBriefs(): Record<VariantArm, VariantBrief> {
-  const brief = (of: LadderArm, changes: string, has: string): VariantBrief => ({ of, changes, has, text: armBrief(has) });
+  const brief = (of: LadderArm, changes: string, has: string, guide?: string): VariantBrief => ({ of, changes, has, ...(guide ? { guide } : {}), text: armBrief(has, guide) });
   return {
     'agent-grep-catalog': brief('agent-grep', 'a catalog file of the documents: path, title, date', GREP_CATALOG_HAS()),
     'agent-knode-wiki-first': brief('agent-knode-wiki-sources', 'may answer from a page that states the fact and its source, and cite the page', KNODE_WIKI_FIRST_HAS),
+    'agent-knode-tables': brief('agent-knode-full', 'one more tool, knode_table, over the table facts read from the build\'s documents without a model', AGENT_KNODE_TABLES_HAS, knodeFullGuide({ tables: true })),
   };
 }

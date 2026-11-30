@@ -6,7 +6,8 @@ import { graphSearch } from '../src/graph/query.js';
 import { EmbeddingProvider } from '../src/ingest/embeddings.js';
 import { keywordTerms, queryTerms, search, termCount } from '../src/search/search.js';
 import { Store } from '../src/store/db.js';
-import { gramQuery, MATCH_INDEXES, termGrams } from '../src/store/grams.js';
+import { gramQuery, MATCH_INDEXES, phraseGrams, termGrams } from '../src/store/grams.js';
+import { documentsNaming } from '../src/wiki/corpus-views.js';
 
 /**
  * Substring matching through the gram index (src/store/grams.ts): the
@@ -171,6 +172,102 @@ describe('the grams a term needs', () => {
         expect({ m, grams, hit }).toEqual({ m, grams, hit: held >= m });
       }
     }
+  });
+});
+
+describe('the grams a phrase needs', () => {
+  it('are the grams of each of its runs: a name with a space, a bracket or two scripts has them', () => {
+    expect(phraseGrams('hain celestial')).toEqual(['hai', 'ain', 'cel', 'ele', 'les', 'est', 'sti', 'tia', 'ial']);
+    expect(phraseGrams('西安银行a股可转债')).toEqual(['西安', '安银', '银行', '股可', '可转', '转债']);
+    expect(phraseGrams('公允价值变动净收益/(损失)')).toEqual(['公允', '允价', '价值', '值变', '变动', '动净', '净收', '收益', '损失']);
+    expect(phraseGrams('asc 350-40')).toEqual(['asc', '350', '50-', '0-4', '-40']);
+    expect(phraseGrams('us treasury')).toEqual(['us', 'tre', 'rea', 'eas', 'asu', 'sur', 'ury']);
+    // a term that is one run: what termGrams gives
+    for (const term of ['宁德时代', 'hbm3e', 'ai', '2026-10-28']) expect(phraseGrams(term)).toEqual(termGrams(term));
+    // no run of two characters: nothing an index could look up
+    expect(phraseGrams('a股')).toEqual([]);
+    expect(phraseGrams('5 %')).toEqual([]);
+    expect(phraseGrams('ＡＢ')).toEqual([]);
+  });
+
+  it('are among the grams match_grams indexes for every text that holds the phrase, wherever it starts and ends', async () => {
+    const texts = [
+      'The Hain Celestial Group, Inc. files its annual report; see ASC 350-40 and U.S. Treasury notes.',
+      '江苏银行2021年度利润分配方案已经股东大会审议通过，公允价值变动净收益/(损失)列示如下。',
+      '西安银行A股可转换公司债券（“可转债”）于2023年发行，Bank of Xi’an Co., Ltd.为发行人。',
+      'thunder armour-plated x_y.z $NVDA GB300 第1条 a.b-c_d 5% of items',
+    ];
+    let checked = 0;
+    for (const text of texts) {
+      const lower = text.toLowerCase();
+      // every substring of the lowercased text, as a name compared with it would be
+      for (let i = 0; i < lower.length; i++) {
+        for (const len of [2, 3, 5, 8, 13, 21]) {
+          const phrase = lower.slice(i, i + len);
+          const grams = phraseGrams(phrase);
+          if (phrase.length < len || grams.length === 0) continue;
+          const [{ hit }] = await store.query<{ hit: boolean }>(`SELECT match_grams($1) @@ $2::tsquery AS hit`, [text, gramQuery([grams], 1)]);
+          expect({ text, phrase, hit }).toEqual({ text, phrase, hit: true });
+          checked++;
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(600);
+  });
+});
+
+describe('the documents naming a family', () => {
+  // families the index used to leave to a scan of every chunk: a name of several words, of two scripts, with a bracket
+  const families = [
+    ['Nintendo Entertainment System'],
+    ['limit on items', 'limit for the year'],
+    ['宁德时代的储能业务', 'HBM3E'],
+    ['海力士的HBM3E', '编号r_6f406e239a'],
+    ['items per year for the platform'],
+    ['业务往来记录。'],
+    ['no such name anywhere', '查无此名'],
+  ];
+
+  it('finds the same documents through the index as by reading every chunk', async () => {
+    for (const names of families) {
+      const indexed = await documentsNaming(store, names);
+      const scanned = await withoutIndexes(() => documentsNaming(store, names));
+      const key = (r: typeof indexed) => ({ capped: r.capped, docs: [...r.docs].sort((a, b) => (a.path < b.path ? -1 : 1)) });
+      expect({ names, ...key(indexed) }).toEqual({ names, ...key(scanned) });
+    }
+    // and they are found: the fixture holds them
+    expect((await documentsNaming(store, families[0])).docs.map((d) => d.path)).toEqual(['raw/docs/d-n01.md']);
+    expect((await documentsNaming(store, families[1])).docs.length).toBe(40);
+    // HBM3E stands against a CJK letter in k05 and k07: not a whole word there, so not a hit (`nameHits`), by either way
+    expect((await documentsNaming(store, families[2])).docs.map((d) => d.path)).toEqual(['raw/docs/d-k01.md']);
+    expect((await documentsNaming(store, families[5])).docs.length).toBe(60);
+    expect((await documentsNaming(store, families[6])).docs).toEqual([]);
+  });
+
+  it('looks a name of several runs up in the index and lets the text decide; a name with no run reads every chunk', async () => {
+    const plans = await plansOf('FROM chunks c', () => documentsNaming(store, ['Nintendo Entertainment System', '宁德时代的储能业务']));
+    expect(plans[0]).toContain(MATCH_INDEXES.chunks.name);
+    const sent: string[] = [];
+    const query = store.query.bind(store);
+    store.query = (async (sql: string, params?: unknown[]) => {
+      sent.push(sql);
+      return query(sql, params);
+    }) as typeof store.query;
+    try {
+      await documentsNaming(store, ['Nintendo Entertainment System']);
+      await documentsNaming(store, ['Nintendo']);
+      await documentsNaming(store, ['A股', 'Nintendo Entertainment System']);
+    } finally {
+      store.query = query;
+    }
+    const first = sent.filter((q) => /^\s*(WITH candidates|SELECT c\.id FROM chunks c WHERE)/.test(q));
+    expect(first.length).toBe(3);
+    // several runs: the index narrows, the text decides, in document order
+    expect(first[0]).toMatch(/WITH candidates AS MATERIALIZED \(SELECT c\.id FROM chunks c WHERE match_grams\(c\.content\) @@ \$1::tsquery\)[\s\S]*strpos\(lower\(c\.content\), \$2\) > 0[\s\S]*ORDER BY c\.document_id, c\.seq LIMIT \$3/);
+    // one run: the index alone, as before
+    expect(first[1]).toBe('SELECT c.id FROM chunks c WHERE match_grams(c.content) @@ $1::tsquery LIMIT $2');
+    // a name the index cannot serve: every chunk is read, as before
+    expect(first[2]).toBe('SELECT c.id FROM chunks c WHERE (strpos(lower(c.content), $1) > 0 OR strpos(lower(c.content), $2) > 0) LIMIT $3');
   });
 });
 

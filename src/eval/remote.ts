@@ -221,8 +221,23 @@ export class ServeQueue implements EvalQueue {
   private pollAbort: AbortController | null = null;
   private readonly watched = new WeakSet<AbortSignal>();
   private closedQueue = false;
+  /**
+   * Held while a piece waits: the timers that flush and poll are unref'd, so a process with nothing else
+   * open (`eval score --remote`, which holds no server, tool host or slot) exited with its judge calls
+   * scheduled and never sent, exit code 0 and nothing scored. A run holds other handles and never showed it.
+   */
+  private keepAlive: NodeJS.Timeout | null = null;
 
   constructor(private readonly serveUrl: string, private readonly token: string, private readonly opts: { scope?: string | null; deadlineMs?: number } = {}) {}
+
+  /** Hold the process open while any piece waits; let it go once none does. */
+  private holdOpen(): void {
+    if (this.wanted.size > 0 && !this.keepAlive) this.keepAlive = setInterval(() => {}, 60_000);
+    else if (this.wanted.size === 0 && this.keepAlive) {
+      clearInterval(this.keepAlive);
+      this.keepAlive = null;
+    }
+  }
 
   get origin(): string {
     return this.serveUrl;
@@ -263,6 +278,7 @@ export class ServeQueue implements EvalQueue {
         had.resolve.push(resolve);
         had.published = false;
       } else this.wanted.set(spec.key, { spec, resolve: [resolve], published: false, sending: false });
+      this.holdOpen();
       this.scheduleFlush();
     });
   }
@@ -281,6 +297,7 @@ export class ServeQueue implements EvalQueue {
     const w = this.wanted.get(key);
     if (!w) return;
     this.wanted.delete(key);
+    this.holdOpen();
     for (const r of w.resolve) r(outcome);
   }
 

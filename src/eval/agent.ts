@@ -565,9 +565,12 @@ async function runAgentOnce(opts: AgentRunOptions, api?: { baseUrl: string; apiK
 }
 
 /** A copy of `src` in a fresh temp directory with nothing beside it, for an agent to read. */
-export function isolatedCopy(src: string, name = 'kb'): { dir: string; cleanup: () => void } {
-  const { root, cleanup } = evalTempDir('ro');
+export async function isolatedCopy(src: string, name = 'kb'): Promise<{ dir: string; cleanup: () => void }> {
+  const { root, cleanupLater } = evalTempDir('ro');
   const dir = path.join(root, name);
-  fs.cpSync(src, dir, { recursive: true });
-  return { dir, cleanup };
+  // copied and removed off the event loop (docs/design/38): a question's copy of the 100x reports corpus (47,300 files)
+  // took 17 s to copy and 10 s to remove, synchronously, so a run answering 15 at once stopped answering serve's polls
+  // and its workers sat idle with its sessions unsent
+  await fs.promises.cp(src, dir, { recursive: true });
+  return { dir, cleanup: cleanupLater };
 }
