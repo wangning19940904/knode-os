@@ -1009,7 +1009,7 @@ export const KNODE_WIKI_FIRST_HAS = WIKI_FIRST_HAS('wiki/, generated pages; wiki
 
 export const PREFLIGHT_HAS = 'A zero-LLM Preflight Knowledge Map (matched entities/aliases, 1-hop graph relations, candidate directories, top ranked files, matched table facts, and key claims) is pre-injected before the question.';
 
-export const PREFLIGHT_GUIDE = 'Preflight map: start directly from the injected entities, candidate directories, files, table facts, and claims instead of blind ls/rg discovery. Use `cat`/`sed` or targeted `rg` on the listed files/directories to verify exact wording; for counts, exhaustive lists, timelines, or absence checks, still verify across the full directory with `rg` or `knode_claims`/`knode_query`.';
+export const PREFLIGHT_GUIDE = 'Preflight map: use the injected entities, titles, candidate directories, files, table facts, and claims as starting leads — never assume the #1 file or partial hits are exhaustive. Look-alike events/entities in the same year or directory can rank #1, so verify titles and `rg` candidate directories before concluding from one file; never rank, aggregate, or decline from partial table facts or claims without checking missing subjects/periods in `raw/docs/` with `rg` or `knode_table`/`knode_claims`/`knode_query`.';
 
 export const AGENT_KNODE_FULL_HAS = `${KNODE_WIKI_FIRST_HAS} You also have knode's retrieval tools (on the MCP server knode) over an index built from the same documents: ${KNODE_FULL_TOOLS.join(', ')}. Their results name documents as raw/docs/<path> and pages as wiki/<page>, the paths of the current directory. A tool call counts against the budget as a command does. ${PREFLIGHT_HAS}`;
 

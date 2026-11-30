@@ -26,7 +26,7 @@ const LINE_ITEMS: readonly (readonly string[])[] = [
   ['revenue', '营业收入', 'revenue', 'revenues', 'net revenue', 'net revenues', 'net sales', 'sales', 'sales revenue', 'operating revenue', 'operating revenues'],
   ['total_revenue', '营业总收入', 'total revenue', 'total revenues', 'total net revenue', 'total net revenues', 'total operating revenues', 'total net sales'],
   ['cost_of_revenue', '营业成本', 'cost of revenue', 'cost of revenues', 'cost of sales', 'cost of goods sold', 'costs of revenue', 'cost of net revenues'],
-  ['total_operating_cost', '营业总成本', 'total costs and expenses', 'total operating costs and expenses', 'total operating costs'],
+  ['total_operating_cost', '营业总成本', '营业支出', 'total costs and expenses', 'total operating costs and expenses', 'total operating costs'],
   ['total_operating_expenses', 'total operating expenses', 'operating expenses, total'],
   ['gross_profit', '毛利', '毛利润', 'gross profit', 'gross margin'],
   ['tax_and_surcharges', '税金及附加', '营业税金及附加'],
@@ -56,6 +56,16 @@ const LINE_ITEMS: readonly (readonly string[])[] = [
   ['eps_basic', '基本每股收益', 'basic earnings per share', 'earnings per share, basic', 'basic', 'net income per share, basic', 'net loss per share, basic', 'basic net income per share', 'basic net loss per share', 'net loss per share - basic', 'net income per share - basic', 'basic and diluted', 'basic and diluted net loss per share', 'net loss per share, basic and diluted', 'net loss per share - basic and diluted', 'basic and diluted loss per share', 'loss per share, basic and diluted', 'net loss per common share - basic and diluted'],
   ['eps_diluted', '稀释每股收益', 'diluted earnings per share', 'earnings per share, diluted', 'diluted', 'net income per share, diluted', 'net loss per share, diluted', 'diluted net income per share', 'diluted net loss per share', 'net loss per share - diluted', 'net income per share - diluted'],
   ['weighted_average_roe', '加权平均净资产收益率', 'weighted average return on equity'],
+  ['roe', '净资产收益率', 'return on equity', 'roe'],
+  ['roa', '总资产收益率', '平均总资产回报率', '平均总资产收益率', 'return on assets', 'return on average assets', 'roa'],
+  ['capital_adequacy_ratio', '资本充足率', 'capital adequacy ratio'],
+  ['tier1_capital_adequacy_ratio', '一级资本充足率', 'tier 1 capital adequacy ratio'],
+  ['core_tier1_capital_adequacy_ratio', '核心一级资本充足率', 'core tier 1 capital adequacy ratio'],
+  ['non_performing_loan_ratio', '不良贷款率', 'non-performing loan ratio', 'npl ratio'],
+  ['provision_coverage_ratio', '拨备覆盖率', 'provision coverage ratio', 'allowance coverage ratio'],
+  ['net_interest_income', '利息净收入', 'net interest income'],
+  ['fee_and_commission_net_income', '手续费及佣金净收入', 'net fee and commission income', 'fee and commission net income'],
+  ['cost_to_income_ratio', '成本收入比', 'cost-to-income ratio', 'cost to income ratio'],
   ['cash', '货币资金', 'cash and cash equivalents', 'cash', 'cash and equivalents', 'cash and cash equivalent'],
   ['trading_financial_assets', '交易性金融资产', 'trading securities', 'short-term investments'],
   ['notes_receivable', '应收票据', 'notes receivable'],
@@ -122,8 +132,65 @@ const LINE_ITEM: ReadonlyMap<string, string> = (() => {
   return m;
 })();
 
+const SYNONYMS_BY_KEY: ReadonlyMap<string, readonly string[]> = (() => {
+  const m = new Map<string, string[]>();
+  for (const group of LINE_ITEMS) {
+    const [key, ...aliases] = group;
+    const unique = [...new Set(aliases.map((alias) => foldLabel(alias)))];
+    m.set(key, unique);
+  }
+  return m;
+})();
+
+const SCAN_SYNONYMS: readonly { spelling: string; key: string; isCjk: boolean }[] = (() => {
+  const items: { spelling: string; key: string; isCjk: boolean }[] = [];
+  const seen = new Set<string>();
+  for (const group of LINE_ITEMS) {
+    const [key, ...aliases] = group;
+    for (const raw of aliases) {
+      const spelling = foldLabel(raw);
+      if (!spelling || seen.has(spelling)) continue;
+      const isCjk = /[\u4e00-\u9fff]/.test(spelling);
+      const allowLatin = !isCjk && (spelling.includes(' ') || spelling === 'ebitda' || spelling === 'capex');
+      if ((isCjk && spelling.replace(/[^\u4e00-\u9fff]/g, '').length >= 3) || allowLatin) {
+        seen.add(spelling);
+        items.push({ spelling, key, isCjk });
+      }
+    }
+  }
+  return items.sort((left, right) => right.spelling.length - left.spelling.length);
+})();
+
 /** Every key the synonym groups define. */
 export const LINE_ITEM_KEYS: ReadonlySet<string> = new Set(LINE_ITEMS.map((g) => g[0]));
+
+/** All folded row-label spellings defined for a canonical key (empty when unknown). */
+export function synonymLabelsForKey(key: string): readonly string[] {
+  return SYNONYMS_BY_KEY.get(key) ?? [];
+}
+
+/** Known unambiguous financial statement metrics explicitly mentioned in `text`, longest-first. */
+export function knownMetricsInText(text: string): string[] {
+  const folded = foldLabel(text);
+  if (!folded) return [];
+  const found: string[] = [];
+  const seenKeys = new Set<string>();
+  const isAlnum = (ch: string | undefined) => ch !== undefined && /[a-z0-9]/.test(ch);
+  for (const item of SCAN_SYNONYMS) {
+    if (seenKeys.has(item.key)) continue;
+    let matched = false;
+    for (let at = folded.indexOf(item.spelling); at >= 0; at = folded.indexOf(item.spelling, at + 1)) {
+      if (item.isCjk || (!isAlnum(folded[at - 1]) && !isAlnum(folded[at + item.spelling.length]))) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) continue;
+    seenKeys.add(item.key);
+    found.push(item.spelling);
+  }
+  return found;
+}
 
 function foldLabel(s: string): string {
   return s

@@ -7,8 +7,9 @@ import type { EmbeddingProvider } from '../src/ingest/embeddings.js';
 import { sync } from '../src/ingest/sync.js';
 import type { LlmClient } from '../src/llm/client.js';
 import { ask } from '../src/search/ask.js';
-import { labelKey } from '../src/tables/labels.js';
-import { tableMatrix } from '../src/tables/store.js';
+import { queryClaims } from '../src/store/claims.js';
+import { knownMetricsInText, labelKey } from '../src/tables/labels.js';
+import { subjectNeedleMatches, tableMatrix } from '../src/tables/store.js';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'knode-ask-table-'));
 const opened: AppContext[] = [];
@@ -116,5 +117,141 @@ describe('table facts bilingual aliases, semantic fallback, and Ask integration'
     expect(res.facts.some((f) => f.type === 'table' && f.statement.includes('1,234.50'))).toBe(true);
     expect(capturedPrompts[0]).toContain('raw/docs/beta-2024.md#L');
     expect(capturedPrompts[0]).toContain('单位：万元');
+  });
+
+  it('returns empty matrix with expected missing entries quickly when subject filter matches no documents', async () => {
+    const dir = path.join(tmp, 'ws-subject-miss');
+    fs.mkdirSync(dir, { recursive: true });
+    writeDoc(
+      dir,
+      'raw/docs/gamma-2024.md',
+      [
+        '# 格力电器 2024年一季度报告',
+        '',
+        '| 科目 | 2024-03-31 |',
+        '| --- | --- |',
+        '| 营业收入 | 36,364,000,000 |',
+      ].join('\n'),
+    );
+    const ctx = await createContext(dir);
+    ctx.config.extraction.tableFacts = { enabled: true };
+    opened.push(ctx);
+    await sync(ctx, { datasources: false, llmGraph: false });
+
+    const missed = await tableMatrix(ctx.store, {
+      metrics: ['营业收入', '净利润'],
+      subjects: ['不存在的公司'],
+    });
+    expect(missed.rows).toEqual([]);
+    expect(missed.columns).toEqual([]);
+    expect(missed.missing).toEqual([
+      { subject: '不存在的公司', metric: '营业收入' },
+      { subject: '不存在的公司', metric: '净利润' },
+    ]);
+  });
+
+  it('preserves exact matched count and truncated flag when queryClaims pushes LIMIT to SQL', async () => {
+    const dir = path.join(tmp, 'ws-claims-limit');
+    fs.mkdirSync(dir, { recursive: true });
+    const ctx = await createContext(dir);
+    opened.push(ctx);
+    await ctx.store.query(
+      `INSERT INTO entities (id, name, type, aliases, description, mention_count)
+       VALUES ('ent-limit-1', 'LimitCorp', 'organization', '[]'::jsonb, 'Test corp', 10)`,
+    );
+    for (let idx = 1; idx <= 5; idx++) {
+      await ctx.store.query(
+        `INSERT INTO claims (id, subject_id, type, statement, status, kind, valid_from)
+         VALUES ($1, 'ent-limit-1', 'fact', $2, 'fact', 'fact', $3::timestamptz)`,
+        [`cl-limit-${idx}`, `LimitCorp fact #${idx}`, `2024-0${idx}-01T00:00:00Z`],
+      );
+    }
+
+    const limited = await queryClaims(ctx.store, { subject: 'ent-limit-1', limit: 2 });
+    expect(limited.claims).toHaveLength(2);
+    expect(limited.matched).toBe(5);
+    expect(limited.entries).toBe(5);
+    expect(limited.truncated).toBe(true);
+
+    const full = await queryClaims(ctx.store, { subject: 'ent-limit-1', limit: 10 });
+    expect(full.claims).toHaveLength(5);
+    expect(full.matched).toBe(5);
+    expect(full.truncated).toBe(false);
+  });
+
+  it('matches bank 营业支出 via 营业总成本, resolves reverse aliases, enforces short-ticker boundaries, and flags partial coverage', async () => {
+    expect(labelKey('营业支出')).toBe('total_operating_cost');
+    expect(labelKey('资本充足率')).toBe('capital_adequacy_ratio');
+    expect(new Set(knownMetricsInText('按2022年末资本充足率与营业总成本排序'))).toEqual(new Set(['资本充足率', '营业总成本']));
+    expect(subjectNeedleMatches('bke annual report market summary', 'ke')).toBe(false);
+    expect(subjectNeedleMatches('kimball electronics (ke) 2023 annual report', 'ke')).toBe(true);
+    expect(subjectNeedleMatches('raw/docs/600036-2022年年度报告.md', '600036')).toBe(true);
+
+    const dir = path.join(tmp, 'ws-coverage-alias');
+    fs.mkdirSync(dir, { recursive: true });
+    writeDoc(
+      dir,
+      'raw/docs/cmb-2022.md',
+      [
+        '# 招商银行 2022年年度报告',
+        '',
+        '单位：百万元',
+        '',
+        '| 项目 | 2022 |',
+        '| --- | --- |',
+        '| 营业支出 | 180,250 |',
+      ].join('\n'),
+    );
+    writeDoc(
+      dir,
+      'raw/docs/market-2022.md',
+      [
+        '# Market Holdings 2022 Annual Report',
+        '',
+        '| Line Item | 2022 |',
+        '| --- | --- |',
+        '| Net income | 9,500 |',
+      ].join('\n'),
+    );
+    const ctx = await createContext(dir);
+    ctx.config.extraction.tableFacts = { enabled: true };
+    opened.push(ctx);
+    await sync(ctx, { datasources: false, llmGraph: false });
+
+    await ctx.store.query(
+      `INSERT INTO entities (id, name, type, aliases, description, mention_count)
+       VALUES ('ent-cmb', '招商银行', 'organization', '["600036"]'::jsonb, 'China Merchants Bank', 5)`,
+    );
+
+    // Query by stock code alias '600036' + missing '601398' across 2022 and 2021
+    const res = await tableMatrix(ctx.store, {
+      metrics: ['营业总成本'],
+      subjects: ['600036', '601398'],
+      periods: ['2022', '2021'],
+    });
+    expect(res.rows).toHaveLength(1);
+    expect(res.rows[0].subject).toBe('600036');
+    expect(res.rows[0].cells['2022']?.value).toBe(180250);
+    expect(res.rows[0].cells['2021']).toBeNull();
+    expect(res.missing).toEqual([{ subject: '601398', metric: '营业总成本' }]);
+    expect(res.coverage).toEqual({
+      requestedSubjects: 2,
+      matchedSubjects: 1,
+      missingSubjects: ['601398'],
+      incompleteCells: [{ subject: '600036', metric: '营业总成本', missingPeriods: ['2021'] }],
+    });
+    expect(res.note).toContain('INCOMPLETE COVERAGE');
+    expect(res.note).toContain('601398');
+    expect(res.note).toContain('2021');
+
+    // Short ticker 'KE' must NOT falsely match 'Market Holdings'
+    const tickerRes = await tableMatrix(ctx.store, {
+      metrics: ['net_income'],
+      subjects: ['KE'],
+      periods: ['2022'],
+    });
+    expect(tickerRes.rows).toEqual([]);
+    expect(tickerRes.coverage?.missingSubjects).toEqual(['KE']);
+    expect(tickerRes.note).toContain('INCOMPLETE COVERAGE');
   });
 });

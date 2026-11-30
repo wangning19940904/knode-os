@@ -1,6 +1,7 @@
 import type { EmbeddingProvider } from '../ingest/embeddings.js';
 import type { Store } from '../store/db.js';
-import { tableMatrix, type TableCell, type TableMatrix } from '../tables/store.js';
+import { knownMetricsInText } from '../tables/labels.js';
+import { tableMatrix, type TableCell, type TableCoverage, type TableMatrix } from '../tables/store.js';
 import type { ClaimItem } from '../types.js';
 import { asksForValue, metricTerms } from './rows.js';
 import type { Subject } from './subjects.js';
@@ -13,6 +14,8 @@ export interface AskTableFactsResult {
   facts: (ClaimItem & { chunkId: null; date: string | null })[];
   /** Summary metadata recorded on AskRoute. */
   summary: { metrics: string[]; subjects: number; rows: number; cells: number };
+  /** Coverage info when subjects or periods were scoped (surfaces missing subjects/periods). */
+  coverage?: TableCoverage;
 }
 
 /** Extract explicit years / quarters / dates named in the question (e.g. 2024, 2024-Q1, 2024-03-31). */
@@ -80,12 +83,22 @@ export async function tableFactsForAsk(
   subjects: readonly Subject[],
   opts: { embedder?: EmbeddingProvider; paths?: string[] } = {},
 ): Promise<AskTableFactsResult | null> {
-  if (!asksForValue(question)) return null;
+  const knownMetrics = knownMetricsInText(question);
+  if (!knownMetrics.length && !asksForValue(question)) return null;
   const countRows = await store.query<{ has_any: boolean }>(`SELECT EXISTS (SELECT 1 FROM table_facts LIMIT 1) AS has_any`).catch(() => []);
   if (!countRows[0]?.has_any) return null;
 
   const subjectNames = subjects.filter((subj) => !subj.concept).map((subj) => subj.text);
-  const metrics = metricTerms(question, subjectNames).slice(0, 6);
+  const combinedMetrics: string[] = [];
+  const seenMetricLower = new Set<string>();
+  for (const term of [...knownMetrics, ...metricTerms(question, subjectNames)]) {
+    const lowered = term.toLowerCase();
+    if (seenMetricLower.has(lowered)) continue;
+    seenMetricLower.add(lowered);
+    combinedMetrics.push(term);
+    if (combinedMetrics.length >= 6) break;
+  }
+  const metrics = combinedMetrics;
   if (!metrics.length) return null;
 
   const periods = periodsInQuestion(question);
@@ -112,5 +125,6 @@ export async function tableFactsForAsk(
       rows: facts.length,
       cells,
     },
+    ...(matrix.coverage ? { coverage: matrix.coverage } : {}),
   };
 }

@@ -96,7 +96,7 @@ export function metricTerms(question: string, names: string[] = []): string[] {
   }
   // asides first (a parenthesis, how to answer), then the periods
   rest = rest.replace(/（[^）]*）/g, '\u0000').replace(ZH_ASIDE, '\u0000');
-  rest = rest.replace(/\d{4}\s*(?:年度?|财年)?|(?:第?[一二三四1-4]\s*季度|[上下]半年|Q[1-4])/gi, '\u0000');
+  rest = rest.replace(/\d{4}\s*(?:年末|年初|年底|年度?|财年)?|(?:第?[一二三四1-4]\s*季度|[上下]半年|Q[1-4])/gi, '\u0000');
   if (/[一-鿿]/.test(rest)) {
     for (const part of rest.split(/[\u0000，,。？?！!；;：:“”"‘’'（）()\n]+/)) {
       let s = part.trim().replace(ZH_HEAD, '').replace(/^(?:的|在|和|与|及|其|中|里|各|年|周|所有|全部)+/, '');

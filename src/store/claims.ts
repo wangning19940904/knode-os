@@ -332,21 +332,23 @@ export async function queryClaims(store: Store, q: ClaimQuery = {}): Promise<Cla
     ? where
     : [...where, live('cl', p), validOverlap('cl', p, t), evidenceFilterSql('cl.id', 'claim', p, f, null)];
 
-  const rows = await store.query<Row>(
+  const pushLimit = !t.txTime && !(timeline && q.fold !== false) && !q.firstMention;
+  const rows = await store.query<Row & { _matched?: number }>(
     `SELECT cl.id, cl.subject_id, se.name AS subject, cl.object_id, oe.name AS object,
             cl.type, cl.statement, cl.status, cl.kind, cl.valid_from, cl.valid_to,
             cl.event_at, cl.observed_at, cl.superseded_by, cl.effective_at, cl.date_source,
             cl.attribute, cl.value_num, cl.value_text, cl.unit,
-            s.key AS source_path, cl.evidence_count, cl.tx_from
+            s.key AS source_path, cl.evidence_count, cl.tx_from${pushLimit ? ', count(*) OVER()::int AS _matched' : ''}
      FROM claims cl
      JOIN entities se ON se.id = cl.subject_id
      LEFT JOIN entities oe ON oe.id = cl.object_id
      LEFT JOIN scopes s ON s.id = cl.primary_scope_id
      ${scan.length ? `WHERE ${scan.join(' AND ')}` : ''}
-     ORDER BY ${timeline ? `${DATE_KEY} ASC NULLS LAST, cl.tx_from ASC, cl.id` : 'cl.valid_from DESC NULLS LAST, cl.tx_from DESC'}`,
+     ORDER BY ${timeline ? `${DATE_KEY} ASC NULLS LAST, cl.tx_from ASC, cl.id` : 'cl.valid_from DESC NULLS LAST, cl.tx_from DESC'}${pushLimit ? ` LIMIT ${p.add(limit)}` : ''}`,
     p.list,
   );
 
+  const totalMatched = pushLimit ? (rows[0]?._matched ?? 0) : null;
   const asOf = t.txTime ? await foldAsOf(store, rows, t, f) : rows;
   // an as_of read re-dates rows from the evidence of then: order them again
   const ordered = (timeline && t.txTime ? sortByDate(asOf) : asOf).map(dated);
@@ -358,11 +360,13 @@ export async function queryClaims(store: Store, q: ClaimQuery = {}): Promise<Cla
     : projected.map((r) => ({ kind: 'single', head: r, members: [r], changes: [] }));
   const page = entries.slice(0, limit);
   const sources = await sourcesOf(store, page.flatMap((e) => e.members.map((m) => m.id)));
-  const truncated = entries.length > page.length;
+  const matchedCount = totalMatched ?? projected.length;
+  const entriesCount = totalMatched ?? entries.length;
+  const truncated = entriesCount > page.length;
   const result: ClaimQueryResult = {
     claims: page.map((e) => entryRecord(e, now, sources)),
-    matched: projected.length,
-    entries: entries.length,
+    matched: matchedCount,
+    entries: entriesCount,
     truncated,
     applied: applied(t, f),
   };

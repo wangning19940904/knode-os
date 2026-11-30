@@ -8,7 +8,7 @@ import { applyScope } from '../lineage/scope.js';
 import type { ChatMessage } from '../llm/client.js';
 import type { EmbeddingProvider } from '../ingest/embeddings.js';
 import { Store } from '../store/db.js';
-import { identityNormalizer, isKnownKey, LabelNormalizer, labelKey, cleanLabel } from './labels.js';
+import { identityNormalizer, isKnownKey, LabelNormalizer, labelKey, cleanLabel, synonymLabelsForKey } from './labels.js';
 import { modelPathSegments, modelRowsToFacts, parseTableModelReply, tableModelMessages } from './llm.js';
 import { parseTables, TableFact, TableParse } from './parse.js';
 import { parsePeriod } from './values.js';
@@ -290,11 +290,20 @@ export interface TableCell {
   alternatives?: { value: number | null; text: string; scale: string | null; ref: string; label: string; period: string; table: string | null }[];
 }
 
+export interface TableCoverage {
+  requestedSubjects: number;
+  matchedSubjects: number;
+  missingSubjects: string[];
+  incompleteCells: { subject: string; metric: string; missingPeriods: string[] }[];
+}
+
 export interface TableMatrix {
   columns: string[];
   rows: { subject: string; path: string; metric: string; cells: Record<string, TableCell | null> }[];
   /** Subject × metric pairs nothing matched. */
   missing: { subject: string | null; metric: string }[];
+  /** Coverage summary when subjects or periods are scoped, flagging missing subjects and partial-period gaps. */
+  coverage?: TableCoverage;
   note: string;
 }
 
@@ -415,33 +424,151 @@ function cosineSimilarity(vecA: readonly number[], vecB: readonly number[]): num
   return denom > 0 ? dot / denom : 0;
 }
 
+interface TableDocMeta {
+  document_id: string;
+  subject: string | null;
+  source_path: string;
+  title: string | null;
+}
+
+function isAsciiAlnum(ch: string | undefined): boolean {
+  return ch !== undefined && /[a-z0-9]/.test(ch);
+}
+
+/** Match a subject needle against lowercased haystack, enforcing token boundaries for short/numeric tickers. */
+export function subjectNeedleMatches(haystackLower: string, needleLower: string): boolean {
+  if (!needleLower) return false;
+  const needsBoundary = /^[a-z0-9]+$/.test(needleLower) && (needleLower.length <= 5 || /^\d+$/.test(needleLower));
+  if (!needsBoundary) return haystackLower.includes(needleLower);
+  for (let at = haystackLower.indexOf(needleLower); at >= 0; at = haystackLower.indexOf(needleLower, at + 1)) {
+    if (!isAsciiAlnum(haystackLower[at - 1]) && !isAsciiAlnum(haystackLower[at + needleLower.length])) return true;
+  }
+  return false;
+}
+
+/**
+ * Resolve matching `table_facts.document_id` values via the small active `tables`
+ * scopes set (~hundreds of docs) so downstream queries hit `table_facts_document_idx`
+ * instead of scanning hundreds of thousands of `table_facts` rows with `ILIKE`.
+ */
+async function resolveTableDocumentIds(
+  store: Store,
+  opts: { paths?: readonly string[]; subjectNeedles?: readonly string[] },
+): Promise<string[] | null> {
+  const hasPaths = Boolean(opts.paths?.length);
+  const hasSubjects = Boolean(opts.subjectNeedles?.length);
+  if (!hasPaths && !hasSubjects) return null;
+
+  let docs = await store.query<TableDocMeta>(
+    `SELECT s.meta->>'documentId' AS document_id, tf.subject, tf.source_path, d.title
+     FROM scopes s
+     LEFT JOIN documents d ON d.id = s.meta->>'documentId'
+     JOIN LATERAL (
+       SELECT f.subject, f.source_path FROM table_facts f WHERE f.scope_id = s.id LIMIT 1
+     ) tf ON true
+     WHERE s.kind = 'tables' AND s.status = 'active' AND s.meta->>'documentId' IS NOT NULL`,
+  );
+  if (!docs.length) {
+    docs = await store.query<TableDocMeta>(
+      `SELECT DISTINCT f.document_id, f.subject, f.source_path, d.title
+       FROM table_facts f LEFT JOIN documents d ON d.id = f.document_id`,
+    );
+  }
+  const needles = (opts.subjectNeedles ?? []).map((needle) => needle.toLowerCase());
+  const matched: string[] = [];
+  for (const doc of docs) {
+    if (hasPaths) {
+      const pathOk = opts.paths!.some(
+        (prefix) => doc.source_path === prefix || doc.source_path.startsWith(`${prefix}/`),
+      );
+      if (!pathOk) continue;
+    }
+    if (hasSubjects) {
+      const hay = `${doc.subject ?? ''}\u0000${doc.source_path}\u0000${doc.title ?? ''}`.toLowerCase();
+      if (!needles.some((needle) => subjectNeedleMatches(hay, needle))) continue;
+    }
+    matched.push(doc.document_id);
+  }
+  return matched;
+}
+
+function expandRawLabelKeys(
+  canonicalKeys: readonly string[],
+  reverseMapped: ReadonlyMap<string, readonly string[]>,
+): string[] {
+  const expanded = new Set<string>();
+  for (const key of canonicalKeys) {
+    expanded.add(key);
+    const rawList = reverseMapped.get(key);
+    if (rawList) for (const raw of rawList) expanded.add(raw);
+    for (const synonym of synonymLabelsForKey(key)) expanded.add(synonym);
+  }
+  return [...expanded];
+}
+
+function buildCoverageWarning(
+  subjects: readonly string[],
+  missing: readonly { subject: string | null; metric: string }[],
+  incompleteCells: readonly { subject: string; metric: string; missingPeriods: string[] }[],
+): string | null {
+  const parts: string[] = [];
+  if (subjects.length > 0) {
+    const missingSubjects = [...new Set(missing.map((entry) => entry.subject).filter((subj): subj is string => subj !== null))];
+    if (missingSubjects.length > 0) {
+      const shown = missingSubjects.slice(0, 12).join(', ');
+      const extra = missingSubjects.length > 12 ? ` (+${missingSubjects.length - 12} more)` : '';
+      parts.push(`missing subjects (${missingSubjects.length}/${subjects.length}): ${shown}${extra}`);
+    }
+  } else if (missing.length > 0) {
+    const missingMetrics = [...new Set(missing.map((entry) => entry.metric))];
+    parts.push(`unmatched metrics: ${missingMetrics.join(', ')}`);
+  }
+  if (incompleteCells.length > 0) {
+    const preview = incompleteCells
+      .slice(0, 8)
+      .map((entry) => `${entry.subject}/${entry.metric} missing [${entry.missingPeriods.join(', ')}]`)
+      .join('; ');
+    const extra = incompleteCells.length > 8 ? ` (+${incompleteCells.length - 8} more)` : '';
+    parts.push(`missing requested periods: ${preview}${extra}`);
+  }
+  if (!parts.length) return null;
+  return `INCOMPLETE COVERAGE (${parts.join(' | ')}): Do NOT rank, aggregate, answer, or decline from partial table coverage alone — verify every missing subject or period directly in raw/docs/ (including accounting synonym labels such as 营业支出 vs 营业总成本 or alternate period headers).`;
+}
+
 async function semanticMetricCandidates(
   store: Store,
   embedder: EmbeddingProvider,
   missingMetrics: readonly string[],
-  opts: { paths?: string[]; subjectPatterns?: string[]; threshold: number },
+  opts: { docIds: string[] | null; mapped: ReadonlyMap<string, string>; threshold: number },
 ): Promise<Map<string, string[]>> {
   const matchedLabels = new Map<string, string[]>();
   if (!missingMetrics.length) return matchedLabels;
+  if (opts.docIds !== null && opts.docIds.length === 0) return matchedLabels;
   const params: unknown[] = [];
   const where: string[] = [];
-  if (opts.paths?.length) {
-    params.push(opts.paths);
-    where.push(`(f.source_path = ANY($${params.length}::text[]) OR EXISTS (SELECT 1 FROM unnest($${params.length}::text[]) AS u(prefix) WHERE starts_with(f.source_path, u.prefix || '/')))`);
-  }
-  if (opts.subjectPatterns?.length) {
-    params.push(opts.subjectPatterns);
-    const p = `$${params.length}::text[]`;
-    where.push(`(f.subject ILIKE ANY(${p}) OR f.source_path ILIKE ANY(${p}) OR d.title ILIKE ANY(${p}))`);
+  if (opts.docIds !== null) {
+    params.push(opts.docIds);
+    where.push(`f.document_id = ANY($${params.length}::text[])`);
   }
   const sql = `SELECT f.label_key, min(f.label) AS label, count(*)::int AS freq
-     FROM v_table_facts f LEFT JOIN documents d ON d.id = f.document_id
+     FROM table_facts f
      ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
      GROUP BY f.label_key
      ORDER BY freq DESC, f.label_key
      LIMIT ${MAX_SEMANTIC_SQL_LABELS}`;
-  const distinct = await store.query<{ label_key: string; label: string; freq: number }>(sql, params).catch(() => []);
-  if (!distinct.length) return matchedLabels;
+  const rawDistinct = await store.query<{ label_key: string; label: string; freq: number }>(sql, params).catch(() => []);
+  if (!rawDistinct.length) return matchedLabels;
+  const merged = new Map<string, { label_key: string; label: string; freq: number }>();
+  for (const row of rawDistinct) {
+    const canonical = opts.mapped.get(row.label_key) ?? row.label_key;
+    const existing = merged.get(canonical);
+    if (existing) {
+      existing.freq += Number(row.freq) || 0;
+    } else {
+      merged.set(canonical, { label_key: canonical, label: row.label, freq: Number(row.freq) || 1 });
+    }
+  }
+  const distinct = [...merged.values()];
 
   const queryGramSets = missingMetrics.map((metric) => labelBigrams(metric));
   const allCandidates = distinct.map((row) => {
@@ -532,52 +659,147 @@ function naturalColumn(f: FactRow): string {
 export async function tableMatrix(store: Store, q: TableQuery, opts: TableMatrixOptions = {}): Promise<TableMatrix> {
   const metrics = [...new Set(q.metrics.map((m) => m.trim()).filter(Boolean))];
   if (!metrics.length) throw new Error('knode_table: name at least one metric');
-  const mapped = new Map((await store.query<{ label_key: string; canonical: string }>(`SELECT label_key, canonical FROM table_label_keys`)).map((r) => [r.label_key, r.canonical]));
+  const labelKeyRows = await store.query<{ label_key: string; canonical: string }>(`SELECT label_key, canonical FROM table_label_keys`);
+  const mapped = new Map<string, string>();
+  const reverseMapped = new Map<string, string[]>();
+  for (const row of labelKeyRows) {
+    mapped.set(row.label_key, row.canonical);
+    const bucket = reverseMapped.get(row.canonical);
+    if (bucket) bucket.push(row.label_key);
+    else reverseMapped.set(row.canonical, [row.label_key]);
+  }
   const metricKeys = metrics.map((m) => {
     const k = labelKey(m);
     return { metric: m, key: mapped.get(k) ?? k, raw: cleanLabel(m) };
   });
 
-  const params: unknown[] = [];
-  const where: string[] = [];
-  params.push([...new Set(metricKeys.map((m) => m.key))], [...new Set(metricKeys.map((m) => m.raw))]);
   const contains = q.contains !== false;
+  const canonicalTargetKeys = [...new Set(metricKeys.map((m) => m.key))];
+  const rawTargetKeys = expandRawLabelKeys(canonicalTargetKeys, reverseMapped);
+  const rawTargetLabels = [...new Set([...metricKeys.map((m) => m.raw), ...canonicalTargetKeys.flatMap((key) => synonymLabelsForKey(key))])];
   const likes = metrics.map((m) => `%${m.replace(/[%_\\]/g, (c) => `\\${c}`)}%`);
-  params.push(likes);
-  where.push(`(f.label_key = ANY($1::text[]) OR lower(f.label) = ANY($2::text[])${contains ? ' OR f.label ILIKE ANY($3::text[])' : ''})`);
-  if (q.paths?.length) {
-    params.push(q.paths);
-    where.push(`(f.source_path = ANY($${params.length}::text[]) OR EXISTS (SELECT 1 FROM unnest($${params.length}::text[]) AS u(prefix) WHERE starts_with(f.source_path, u.prefix || '/')))`);
-  }
   const subjects = [...new Set((q.subjects ?? []).map((s) => s.trim()).filter(Boolean))];
-  // a subject also answers to its entity's aliases
   const spellings = new Map<string, string[]>();
-  for (const s of subjects) {
-    const ent = await store.query<{ aliases: unknown }>(
-      `SELECT aliases FROM entities WHERE tx_to IS NULL AND lower(name) = lower($1) LIMIT 1`,
-      [s],
-    ).catch(() => []);
-    const aliases = Array.isArray(ent[0]?.aliases) ? (ent[0].aliases as unknown[]).filter((a): a is string => typeof a === 'string') : [];
-    spellings.set(s, [s, ...aliases].filter((x) => x.length >= 2));
-  }
-  const subjectPatterns = subjects.length
-    ? [...new Set([...spellings.values()].flat())].map((x) => `%${x.replace(/[%_\\]/g, (c) => `\\${c}`)}%`)
-    : undefined;
   if (subjects.length) {
-    params.push(subjectPatterns);
-    const p = `$${params.length}::text[]`;
-    where.push(`(f.subject ILIKE ANY(${p}) OR f.source_path ILIKE ANY(${p}) OR d.title ILIKE ANY(${p}))`);
+    const loweredSubjects = subjects.map((s) => s.toLowerCase());
+    const entRows = await store.query<{ name: string; aliases: unknown }>(
+      `SELECT DISTINCT e.name, e.aliases
+       FROM entities e
+       LEFT JOIN LATERAL jsonb_array_elements_text(
+         CASE WHEN jsonb_typeof(e.aliases) = 'array' THEN e.aliases ELSE '[]'::jsonb END
+       ) a(alias) ON true
+       WHERE e.tx_to IS NULL AND (lower(e.name) = ANY($1::text[]) OR lower(a.alias) = ANY($1::text[]))`,
+      [loweredSubjects],
+    ).catch(() => []);
+    const formsByLowerKey = new Map<string, Set<string>>();
+    for (const row of entRows) {
+      const aliases = Array.isArray(row.aliases) ? (row.aliases as unknown[]).filter((a): a is string => typeof a === 'string') : [];
+      const allForms = [row.name, ...aliases].filter((form) => form.length >= 2);
+      for (const form of allForms) {
+        const key = form.toLowerCase();
+        let bucket = formsByLowerKey.get(key);
+        if (!bucket) {
+          bucket = new Set<string>();
+          formsByLowerKey.set(key, bucket);
+        }
+        for (const candidate of allForms) bucket.add(candidate);
+      }
+    }
+    for (const s of subjects) {
+      const expanded = formsByLowerKey.get(s.toLowerCase());
+      const forms = expanded ? [...new Set([s, ...expanded])] : [s];
+      spellings.set(s, forms.filter((x) => x.length >= 2));
+    }
   }
-  params.push(FACT_CAP + 1);
-  const facts = await store.query<FactRow>(
-    `SELECT f.source_path, f.subject, f.doc_period, d.title, f.table_no, f.table_title, f.line, f.section, f.label, f.label_key,
-            f.period, f.period_key, f.period_span, f.value_num, f.value_text, f.unit, f.scale, f.scale_factor, f.parser, f.confidence
-     FROM v_table_facts f LEFT JOIN documents d ON d.id = f.document_id
-     WHERE ${where.join(' AND ')}
-     ORDER BY f.source_path, f.table_no, f.line, f.col
-     LIMIT $${params.length}`,
-    params,
-  );
+  const subjectNeedles = subjects.length
+    ? [...new Set([...spellings.values()].flat())]
+    : undefined;
+
+  const docIds = await resolveTableDocumentIds(store, {
+    paths: q.paths,
+    subjectNeedles,
+  });
+  if (docIds !== null && docIds.length === 0) {
+    const missing: TableMatrix['missing'] = subjects.length
+      ? subjects.flatMap((subject) => metrics.map((metric) => ({ subject, metric })))
+      : metrics.map((metric) => ({ subject: null, metric }));
+    const warning = buildCoverageWarning(subjects, missing, []);
+    const coverage = subjects.length
+      ? { requestedSubjects: subjects.length, matchedSubjects: 0, missingSubjects: [...subjects], incompleteCells: [] }
+      : undefined;
+    return {
+      columns: [],
+      rows: [],
+      missing,
+      ...(coverage ? { coverage } : {}),
+      note: warning ? `${warning} No table facts matched.` : 'No table facts matched.',
+    };
+  }
+
+  const normalizeFactRow = (row: FactRow): FactRow => ({
+    ...row,
+    label_key: mapped.get(row.label_key) ?? row.label_key,
+  });
+
+  const FACT_COLS = `f.source_path, f.subject, f.doc_period, d.title, f.table_no, f.table_title, f.line, f.section, f.label, f.label_key,
+            f.period, f.period_key, f.period_span, f.value_num, f.value_text, f.unit, f.scale, f.scale_factor, f.parser, f.confidence`;
+
+  let facts: FactRow[];
+  if (docIds !== null) {
+    const params: unknown[] = [docIds, rawTargetKeys, rawTargetLabels];
+    let metricCond = `(f.label_key = ANY($2::text[]) OR lower(f.label) = ANY($3::text[]))`;
+    if (contains) {
+      params.push(likes);
+      metricCond = `(f.label_key = ANY($2::text[]) OR lower(f.label) = ANY($3::text[]) OR f.label ILIKE ANY($4::text[]))`;
+    }
+    params.push(FACT_CAP + 1);
+    facts = (await store.query<FactRow>(
+      `SELECT ${FACT_COLS}
+       FROM table_facts f LEFT JOIN documents d ON d.id = f.document_id
+       WHERE f.document_id = ANY($1::text[]) AND ${metricCond}
+       ORDER BY f.source_path, f.table_no, f.line, f.col
+       LIMIT $${params.length}`,
+      params,
+    )).map(normalizeFactRow);
+  } else {
+    facts = (await store.query<FactRow>(
+      `SELECT ${FACT_COLS}
+       FROM table_facts f LEFT JOIN documents d ON d.id = f.document_id
+       WHERE f.label_key = ANY($1::text[])
+       ORDER BY f.source_path, f.table_no, f.line, f.col
+       LIMIT $2`,
+      [rawTargetKeys, FACT_CAP + 1],
+    )).map(normalizeFactRow);
+    const exactHitMetrics = new Set<string>();
+    for (const factRow of facts) {
+      for (const mk of metricKeys) {
+        if (factRow.label_key === mk.key || factRow.label.toLowerCase() === mk.raw || cleanLabel(factRow.label) === mk.raw) {
+          exactHitMetrics.add(mk.metric);
+        }
+      }
+    }
+    const missedMetrics = metricKeys.filter((mk) => !exactHitMetrics.has(mk.metric));
+    if (missedMetrics.length > 0 && facts.length <= FACT_CAP) {
+      const missLabels = [...new Set(missedMetrics.map((m) => m.raw))];
+      const missLikes = missedMetrics.map((m) => `%${m.metric.replace(/[%_\\]/g, (c) => `\\${c}`)}%`);
+      const fbParams: unknown[] = [missLabels];
+      let fbCond = `lower(f.label) = ANY($1::text[])`;
+      if (contains) {
+        fbParams.push(missLikes);
+        fbCond = `(lower(f.label) = ANY($1::text[]) OR f.label ILIKE ANY($2::text[]))`;
+      }
+      fbParams.push(FACT_CAP + 1 - facts.length);
+      const fbFacts = (await store.query<FactRow>(
+        `SELECT ${FACT_COLS}
+         FROM table_facts f LEFT JOIN documents d ON d.id = f.document_id
+         WHERE ${fbCond}
+         ORDER BY f.source_path, f.table_no, f.line, f.col
+         LIMIT $${fbParams.length}`,
+        fbParams,
+      )).map(normalizeFactRow);
+      if (fbFacts.length) facts = [...facts, ...fbFacts];
+    }
+  }
   const truncated = facts.length > FACT_CAP;
   let rows = facts.slice(0, FACT_CAP);
   const semanticKeys = new Map<string, Set<string>>();
@@ -598,34 +820,29 @@ export async function tableMatrix(store: Store, q: TableQuery, opts: TableMatrix
     const missingForSemantic = metrics.filter((metric) => !hitMetrics.has(metric));
     if (missingForSemantic.length > 0) {
       const matched = await semanticMetricCandidates(store, opts.embedder, missingForSemantic, {
-        paths: q.paths,
-        subjectPatterns,
+        docIds,
+        mapped,
         threshold: opts.semanticThreshold ?? 0.72,
       });
       const extraKeys = [...new Set([...matched.values()].flat())];
       for (const [metric, keys] of matched) semanticKeys.set(metric, new Set(keys));
       if (extraKeys.length > 0) {
-        const semParams: unknown[] = [extraKeys];
+        const rawExtraKeys = expandRawLabelKeys(extraKeys, reverseMapped);
+        const semParams: unknown[] = [rawExtraKeys];
         const semWhere = [`f.label_key = ANY($1::text[])`];
-        if (q.paths?.length) {
-          semParams.push(q.paths);
-          semWhere.push(`(f.source_path = ANY($${semParams.length}::text[]) OR EXISTS (SELECT 1 FROM unnest($${semParams.length}::text[]) AS u(prefix) WHERE starts_with(f.source_path, u.prefix || '/')))`);
-        }
-        if (subjectPatterns?.length) {
-          semParams.push(subjectPatterns);
-          const sp = `$${semParams.length}::text[]`;
-          semWhere.push(`(f.subject ILIKE ANY(${sp}) OR f.source_path ILIKE ANY(${sp}) OR d.title ILIKE ANY(${sp}))`);
+        if (docIds !== null) {
+          semParams.push(docIds);
+          semWhere.push(`f.document_id = ANY($${semParams.length}::text[])`);
         }
         semParams.push(FACT_CAP);
-        const extraFacts = await store.query<FactRow>(
-          `SELECT f.source_path, f.subject, f.doc_period, d.title, f.table_no, f.table_title, f.line, f.section, f.label, f.label_key,
-                  f.period, f.period_key, f.period_span, f.value_num, f.value_text, f.unit, f.scale, f.scale_factor, f.parser, f.confidence
-           FROM v_table_facts f LEFT JOIN documents d ON d.id = f.document_id
+        const extraFacts = (await store.query<FactRow>(
+          `SELECT ${FACT_COLS}
+           FROM table_facts f LEFT JOIN documents d ON d.id = f.document_id
            WHERE ${semWhere.join(' AND ')}
            ORDER BY f.source_path, f.table_no, f.line, f.col
            LIMIT $${semParams.length}`,
           semParams,
-        );
+        )).map(normalizeFactRow);
         rows = [...rows, ...extraFacts];
       }
     }
@@ -633,11 +850,15 @@ export async function tableMatrix(store: Store, q: TableQuery, opts: TableMatrix
 
   // which metric a fact answers: by key or exact label first; by containment only for a metric nothing else matched in that document
   const exactOf = (f: FactRow, m: (typeof metricKeys)[number]) =>
-    f.label_key === m.key || f.label.toLowerCase() === m.raw || cleanLabel(f.label) === m.raw || (semanticKeys.get(m.metric)?.has(f.label_key) ?? false);
+    f.label_key === m.key ||
+    labelKey(f.label) === m.key ||
+    f.label.toLowerCase() === m.raw ||
+    cleanLabel(f.label) === m.raw ||
+    (semanticKeys.get(m.metric)?.has(f.label_key) ?? false);
   const subjectOf = (f: FactRow): string | null => {
     if (!subjects.length) return f.subject ?? f.title ?? f.source_path;
     const hay = `${f.subject ?? ''} ${f.title ?? ''} ${f.source_path}`.toLowerCase();
-    return subjects.find((s) => spellings.get(s)!.some((x) => hay.includes(x.toLowerCase()))) ?? null;
+    return subjects.find((s) => spellings.get(s)!.some((x) => subjectNeedleMatches(hay, x.toLowerCase()))) ?? null;
   };
   const periodTests = (q.periods ?? []).map((p) => ({ name: p, test: periodMatcher(p) }));
 
@@ -708,11 +929,44 @@ export async function tableMatrix(store: Store, q: TableQuery, opts: TableMatrix
   for (const s of haveSubjects) {
     for (const m of metrics) if (!out.some((r) => r.metric === m && (s === null || r.subject === s))) missing.push({ subject: s, metric: m });
   }
+  const incompleteCells: { subject: string; metric: string; missingPeriods: string[] }[] = [];
+  if (periodTests.length > 0) {
+    const coveredPeriods = new Map<string, { subject: string; metric: string; cols: Set<string> }>();
+    for (const row of out) {
+      const key = `${row.subject}\u0000${row.metric}`;
+      let entry = coveredPeriods.get(key);
+      if (!entry) {
+        entry = { subject: row.subject, metric: row.metric, cols: new Set<string>() };
+        coveredPeriods.set(key, entry);
+      }
+      for (const col of columns) {
+        if (row.cells[col] !== null) entry.cols.add(col);
+      }
+    }
+    for (const entry of coveredPeriods.values()) {
+      const missingPeriods = columns.filter((col) => !entry.cols.has(col));
+      if (missingPeriods.length > 0) {
+        incompleteCells.push({ subject: entry.subject, metric: entry.metric, missingPeriods });
+      }
+    }
+  }
+  const missingSubjects = subjects.length
+    ? [...new Set(missing.map((entry) => entry.subject).filter((subj): subj is string => subj !== null))]
+    : [];
+  const matchedSubjects = subjects.length
+    ? subjects.filter((subject) => !missingSubjects.includes(subject)).length
+    : new Set(out.map((row) => row.subject)).size;
+  const coverage =
+    subjects.length > 0 || incompleteCells.length > 0
+      ? { requestedSubjects: subjects.length, matchedSubjects, missingSubjects, incompleteCells }
+      : undefined;
+  const coverageWarning = buildCoverageWarning(subjects, missing, incompleteCells);
   const notes = [
+    ...(coverageWarning ? [coverageWarning] : []),
     'value is as written in the table; valueScaled = value × scaleFactor, the scale read from the table\'s note (scale: its wording; null when the table states none — then the value is as written, not known to be in units).',
     'periodKey "current" / "prior" are the report\'s own columns (本期 / 上期, 期末 / 期初); a current column of a dated report shows the report\'s period end.',
     'Check a cell at ref (path#Lline) when it matters.',
   ];
   if (truncated) notes.push(`More than ${FACT_CAP} cells matched: narrow subjects, metrics or paths.`);
-  return { columns, rows: out, missing, note: notes.join(' ') };
+  return { columns, rows: out, missing, ...(coverage ? { coverage } : {}), note: notes.join(' ') };
 }

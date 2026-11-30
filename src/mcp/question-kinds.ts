@@ -32,7 +32,7 @@ export function questionKindGuide(
   },
 ): string {
   const tableBullet = tools.tableFacts
-    ? `\n- Financial statement or table values across documents (revenue, assets, payables, cash flows, margins across companies or periods): knode_table with metrics=[…] (plus companies/periods if scoped) returns the whole matrix with exact units/scales and path#Lline anchors in one call; verify key lines with ${tools.read} instead of grepping each file.`
+    ? `\n- Financial statement or table values across documents (revenue, assets, payables, cash flows, margins across companies or periods): knode_table with metrics=[…] (plus companies/periods if scoped) returns the whole matrix with exact units/scales and path#Lline anchors in one call; always check \`missing\` and \`coverage.incompleteCells\` and verify any missing companies/periods plus key lines with ${tools.read} or ${tools.grep} instead of ranking or declining from a partial matrix.`
     : '';
   return `Pick the tool by the kind of question:
 - How something changed over time (a metric or progress by week or month-end, a risk from raised to closed, a history): knode_claims subject=<entity> order="timeline" — its changes with their dates and sources, oldest first: replaced values are included, a value restated in later reports is one entry with its \`repeats\`, a weekly series one entry with its \`readings\` (fold=false lists every claim). One call gives the chronology; related=true adds what happened to the subject's members and parts.
