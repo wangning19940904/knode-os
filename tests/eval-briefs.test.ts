@@ -99,8 +99,12 @@ describe('the agents\' command budget', () => {
     expect(agentMaxSteps({})).toBeUndefined();
     expect(agentBudget({ KNODE_EVAL_AGENT_BUDGET: '3' })).toBe(3);
     expect(agentMaxSteps({ KNODE_EVAL_AGENT_BUDGET: '3' })).toBe(5);
+    expect(agentBudget({ KNODE_EVAL_AGENT_BUDGET: '40' })).toBe(40);
+    expect(agentMaxSteps({ KNODE_EVAL_AGENT_BUDGET: '40' })).toBe(42);
+    expect(agentBudget({ KNODE_EVAL_AGENT_BUDGET: '100' })).toBe(100);
+    expect(agentMaxSteps({ KNODE_EVAL_AGENT_BUDGET: '100' })).toBe(102);
     // not a budget: the default
-    for (const bad of ['0', '21', '2.5', 'x']) expect(agentBudget({ KNODE_EVAL_AGENT_BUDGET: bad })).toBe(20);
+    for (const bad of ['0', '101', '2.5', 'x']) expect(agentBudget({ KNODE_EVAL_AGENT_BUDGET: bad })).toBe(20);
     const before = process.env.KNODE_EVAL_AGENT_BUDGET;
     try {
       process.env.KNODE_EVAL_AGENT_BUDGET = '3';

@@ -14,17 +14,19 @@ import { recordAgent, SystemEnv, SystemUnderTest } from './types.js';
 
 /** Commands an answering agent is told it has, unless a run says otherwise (`eval run --agent-budget`). */
 export const AGENT_BUDGET = 20;
+/** Maximum configurable command budget for budget-curve evaluations (e.g. 5 / 10 / 20 / 40 / 100). */
+export const AGENT_BUDGET_MAX = 100;
 
 /**
  * The command budget of this run's answering agents: `KNODE_EVAL_AGENT_BUDGET`
- * (set by `eval run --agent-budget`), 1 to 20, else 20. A low budget is the
+ * (set by `eval run --agent-budget`), 1 to 100, else 20. A low budget is the
  * condition under which what an arm has beside grep can pay for itself: at 20
  * every arm of the 2026-11 campaign answered in four to six commands, so the
  * budget never bound and the arms differed only in what they spent.
  */
 export function agentBudget(env: NodeJS.ProcessEnv = process.env): number {
   const n = Number(env.KNODE_EVAL_AGENT_BUDGET);
-  return Number.isInteger(n) && n >= 1 && n <= AGENT_BUDGET ? n : AGENT_BUDGET;
+  return Number.isInteger(n) && n >= 1 && n <= AGENT_BUDGET_MAX ? n : AGENT_BUDGET;
 }
 
 /**

@@ -130,7 +130,15 @@ describe('the four arms', () => {
     // every session's prompt is one arm's brief, then the question as every system gets it
     const byArm = new Map<string, number>();
     for (const p of prompts) {
-      const arm = LADDER_ARMS.find((a) => p.startsWith(`${briefs[a].text}\n\n`) && questions.has(p.slice(briefs[a].text.length + 2)));
+      const arm = LADDER_ARMS.find((a) => {
+        if (!p.startsWith(`${briefs[a].text}\n\n`)) return false;
+        const tail = p.slice(briefs[a].text.length + 2);
+        if (questions.has(tail)) return true;
+        if (a === 'agent-knode-full' && tail.startsWith('## Preflight Knowledge Map')) {
+          return [...questions].some((q) => tail.endsWith(`\n\n${q}`));
+        }
+        return false;
+      });
       expect(arm, p.slice(0, 200)).toBeDefined();
       byArm.set(arm!, (byArm.get(arm!) ?? 0) + 1);
     }

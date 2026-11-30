@@ -501,7 +501,10 @@ async function runAgentOnce(opts: AgentRunOptions, api?: { baseUrl: string; apiK
         closingRan = false;
         const args = agentArgs(sessionOpts, outFile, catalog);
         if (api) args.splice(args.length - 1, 0, ...apiProviderArgs(api.baseUrl));
-        const main = await runProcess(command, args, opts.prompt, opts.timeoutMs ?? 15 * 60_000, {
+        const defaultTimeoutMs = maxSteps > 25
+          ? Math.min(45 * 60_000, Math.ceil((maxSteps / 25) * 15) * 60_000)
+          : 15 * 60_000;
+        const main = await runProcess(command, args, opts.prompt, opts.timeoutMs ?? defaultTimeoutMs, {
           cwd: opts.cwd, ...(env ? { env } : {}), onSpawn: (c) => (child = c), onStdout: feed,
         });
         for (const id of trace.threads) threads.add(id);

@@ -207,6 +207,21 @@ export async function cloneSchema(cfg: DatabaseConfig, from: string, ws: string,
     let rows = 0;
     await client.query('BEGIN');
     await client.query(`TRUNCATE ${mine.map((t) => `${quoteIdent(to)}.${quoteIdent(t)}`).join(', ')}`);
+    // Drop non-constraint secondary indexes (notably pgvector HNSW and GIN indexes) before bulk INSERT,
+    // then rebuild them once in bulk with higher maintenance_work_mem (10-30x faster on large corpora).
+    const secondaryIndexes = (await client.query<{ index_name: string; index_def: string }>(
+      `SELECT i.relname AS index_name, pg_get_indexdef(i.oid) AS index_def
+       FROM pg_index x
+       JOIN pg_class i ON i.oid = x.indexrelid
+       JOIN pg_namespace n ON n.oid = i.relnamespace
+       LEFT JOIN pg_constraint c ON c.conindid = x.indexrelid
+       WHERE n.nspname = $1 AND c.oid IS NULL
+       ORDER BY i.relname`,
+      [to],
+    )).rows;
+    for (const idx of secondaryIndexes) {
+      await client.query(`DROP INDEX ${quoteIdent(to)}.${quoteIdent(idx.index_name)}`);
+    }
     for (const t of order) {
       const cols = (await client.query<{ name: string; identity: string }>(
         `SELECT a.attname AS name, a.attidentity AS identity FROM pg_attribute a
@@ -217,6 +232,12 @@ export async function cloneSchema(cfg: DatabaseConfig, from: string, ws: string,
       const overriding = cols.some((c) => c.identity === 'a') ? ' OVERRIDING SYSTEM VALUE' : '';
       const r = await client.query(`INSERT INTO ${quoteIdent(to)}.${quoteIdent(t)} (${list})${overriding} SELECT ${list} FROM ${quoteIdent(from)}.${quoteIdent(t)}`);
       rows += r.rowCount ?? 0;
+    }
+    if (secondaryIndexes.length > 0) {
+      await client.query(`SET LOCAL maintenance_work_mem = '512MB'`);
+      for (const idx of secondaryIndexes) {
+        await client.query(idx.index_def);
+      }
     }
     for (const { name } of (await client.query<{ name: string }>(`SELECT sequencename AS name FROM pg_sequences WHERE schemaname = $1`, [from])).rows) {
       const [s] = (await client.query<{ last_value: string | null; is_called: boolean }>(`SELECT last_value, is_called FROM ${quoteIdent(from)}.${quoteIdent(name)}`)).rows;

@@ -473,7 +473,7 @@ export function registerEvalCommands(program: Command): void {
     .option('--agent-headroom-stale <ids>', 'with --agent-headroom-from: questions reworded since the records answered them (task ids, comma-separated, or a file of them one a line): what the records saw of them is dropped, and they are sampled as never seen')
     .option('--agent-sample-only', 'print each pack\'s agent sample — per type what the records saw of the questions it takes, the suspects it leaves out, and how many are expected to be contested — and stop: nothing is built and no model is called')
     .option('--agent-floor <n>', 'with --agent-weights or --agent-headroom-from: agent tasks every type gets before the weights share the rest (default 0 with weights, 1 with headroom)')
-    .option('--agent-budget <n>', 'commands every answering agent is told it has and is held to (n and two more), 1 to 20 (default 20): a low budget tests whether what an arm has beside grep lets it answer in fewer steps; one budget a run directory')
+    .option('--agent-budget <n>', 'commands every answering agent is told it has and is held to (n and two more), 1 to 100 (default 20): supports budget curves such as 5/10/20/40/100; one budget a run directory')
     .option('--agent-update-limit <n>', 'at most n update tasks per pack for agent systems, seeded (default: all of them)')
     .option('--fraction <f>', 'share of the corpus to use; above 1, that many times its size with the pack\'s padding (scale curves)', '1')
     .option('--seed <seed>', 'sampling seed', '0')
@@ -506,7 +506,7 @@ export function registerEvalCommands(program: Command): void {
       // the agents' command budget, read where their briefs are written (systems/agents.ts)
       if (opts.agentBudget !== undefined) {
         const n = Number(opts.agentBudget);
-        if (!Number.isInteger(n) || n < 1 || n > 20) throw new Error('--agent-budget: a whole number of commands, 1 to 20');
+        if (!Number.isInteger(n) || n < 1 || n > 100) throw new Error('--agent-budget: a whole number of commands, 1 to 100');
         process.env.KNODE_EVAL_AGENT_BUDGET = String(n);
       }
       if (opts.agentSampleOnly) {
