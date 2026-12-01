@@ -390,6 +390,7 @@ extraction spot checks.
   its gold the files the commit touched (set F1 by path), its `meta.stratum`
   `named`, `symbol` or `plain`. `eval pack lint` runs before every run;
   `eval run --strata` keeps the tasks of named strata.
+  The recommended 10-pack core suite (7 knowledge-base + 3 agent-memory packs) is documented in `docs/eval/core-benchmark-suite.md`.
 - **Systems.** Track `ladder` = `agent-grep`, `agent-rag`,
   `agent-knode-wiki-sources`, `agent-knode-full`, `knode-ask`, `rag-hybrid`;
   track `single-call` = the last two. `agent-knode` and `agent-knode-wiki` are
