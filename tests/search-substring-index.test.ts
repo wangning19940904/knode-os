@@ -263,7 +263,7 @@ describe('the documents naming a family', () => {
     const first = sent.filter((q) => /^\s*(WITH candidates|SELECT c\.id FROM chunks c WHERE)/.test(q));
     expect(first.length).toBe(3);
     // several runs: the index narrows, the text decides, in document order
-    expect(first[0]).toMatch(/WITH candidates AS MATERIALIZED \(SELECT c\.id FROM chunks c WHERE match_grams\(c\.content\) @@ \$1::tsquery\)[\s\S]*strpos\(lower\(c\.content\), \$2\) > 0[\s\S]*ORDER BY c\.document_id, c\.seq LIMIT \$3/);
+    expect(first[0]).toMatch(/WITH candidates AS MATERIALIZED \(SELECT c\.id, c\.document_id, c\.seq, c\.content FROM chunks c WHERE match_grams\(c\.content\) @@ \$1::tsquery LIMIT \$2\)[\s\S]*SELECT k\.id FROM candidates k WHERE \(strpos\(lower\(k\.content\), \$3\) > 0\)[\s\S]*ORDER BY k\.document_id, k\.seq LIMIT \$4/);
     // one run: the index alone, as before
     expect(first[1]).toBe('SELECT c.id FROM chunks c WHERE match_grams(c.content) @@ $1::tsquery LIMIT $2');
     // a name the index cannot serve: every chunk is read, as before

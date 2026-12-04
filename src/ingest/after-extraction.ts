@@ -29,6 +29,8 @@ export interface AfterExtractionOptions {
    * gives none — its summaries are leased work (src/work/summarize.ts).
    */
   summarize?: () => Promise<string[]>;
+  /** Write entity and corpus pages for this round (default true); false defers them to a final `generateWiki` pass. */
+  pages?: boolean;
 }
 
 /** Entity pages one round creates at most: each is a file the next sync indexes and embeds. */
@@ -88,7 +90,7 @@ export async function afterExtraction(ctx: PagesContext, written: Extracted, opt
     failed('summary claims', err);
   }
 
-  if (written.entityIds.length > 0) {
+  if (opts.pages !== false && written.entityIds.length > 0) {
     try {
       stats.entityPages = await ensureEntityStubs(ctx, { focus: written.entityIds, minClaims: null, minMentions: null, max: ENTITY_PAGES_PER_ROUND, actor: 'entities' });
     } catch (err) {
@@ -96,7 +98,7 @@ export async function afterExtraction(ctx: PagesContext, written: Extracted, opt
     }
   }
 
-  if (written.entityIds.length > 0 || written.claimIds.length > 0) {
+  if (opts.pages !== false && (written.entityIds.length > 0 || written.claimIds.length > 0)) {
     try {
       stats.corpusPages = await ensureCorpusPages(ctx, { focus: { entities: written.entityIds, claims: written.claimIds }, actor: 'corpus' });
     } catch (err) {

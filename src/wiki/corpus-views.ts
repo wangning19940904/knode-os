@@ -186,7 +186,7 @@ interface MentionDoc { path: string; title: string; sha: string; names: [string,
  */
 async function chunksNaming(store: Store, anchors: string[], cap = MENTION_SCAN_CHUNKS): Promise<{ id: string }[]> {
   const p = new Params();
-  const scan = () => `(${anchors.map((a) => `strpos(lower(c.content), ${p.add(a)}) > 0`).join(' OR ')})`;
+  const scan = (alias = 'c') => `(${anchors.map((a) => `strpos(lower(${alias}.content), ${p.add(a)}) > 0`).join(' OR ')})`;
   const ready = matchIndexReady(store, 'chunks');
   const terms = anchors.map(termGrams);
   if (ready && terms.every((g) => g.length > 0)) {
@@ -195,12 +195,12 @@ async function chunksNaming(store: Store, anchors: string[], cap = MENTION_SCAN_
   }
   const phrases = anchors.map(phraseGrams);
   if (ready && phrases.every((g) => g.length > 0)) {
-    // the lookup materialized first, for the same reason; then the text of its candidates alone
-    const candidates = `SELECT c.id FROM chunks c WHERE ${MATCH_INDEXES.chunks.expr('c')} @@ ${p.add(gramQuery(phrases, 1))}::tsquery`;
+    const candidateCap = Math.max(cap * 5, 2500);
+    const candidates = `SELECT c.id, c.document_id, c.seq, c.content FROM chunks c WHERE ${MATCH_INDEXES.chunks.expr('c')} @@ ${p.add(gramQuery(phrases, 1))}::tsquery LIMIT ${p.add(candidateCap)}`;
     return store.query<{ id: string }>(
       `WITH candidates AS MATERIALIZED (${candidates})
-       SELECT c.id FROM chunks c JOIN candidates k ON k.id = c.id WHERE ${scan()}
-       ORDER BY c.document_id, c.seq LIMIT ${p.add(cap)}`,
+       SELECT k.id FROM candidates k WHERE ${scan('k')}
+       ORDER BY k.document_id, k.seq LIMIT ${p.add(cap)}`,
       p.list,
     );
   }

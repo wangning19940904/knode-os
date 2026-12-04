@@ -28,6 +28,8 @@ export interface DocumentPassOptions {
   batchSize?: number;
   /** Parallel model calls; default `extraction.concurrency`. */
   concurrency?: number;
+  /** Write per-pass entity, corpus, and navigation pages (default true); false defers them to a final `generateWiki` pass. */
+  pages?: boolean;
 }
 
 // One pass at a time per data dir: serve's timer, `knode-os extract` and an
@@ -122,11 +124,12 @@ async function runDocumentPassUnlocked(ctx: AppContext, opts: DocumentPassOption
     { entityIds: extracted.touched, claimIds: extracted.touchedClaims, documents: extracted.documents },
     {
       onProgress: progress,
+      pages: opts.pages,
       summarize: () => ensureSourceSummaries(pagesCtx, { limit: batchSize, prefer: extracted.documents, concurrency, actor: 'summarize', onProgress: progress }),
     },
   );
 
-  if (extracted.processed || summaries.length || entityPages.length || corpusPages.length) {
+  if (opts.pages !== false && (extracted.processed || summaries.length || entityPages.length || corpusPages.length)) {
     try {
       const nav = await refreshNavigationIfChanged({ ...ctx, config }, { actor: 'entities' });
       if (nav.written.length || nav.archived.length) progress(`navigation: ${nav.written.length} index pages written, ${nav.archived.length} archived`);

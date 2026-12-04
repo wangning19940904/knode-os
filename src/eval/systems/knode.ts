@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { defaultConfig, defaultRoutedLlmConfig, KnodeConfig, LlmConnection, type SagSearchConfig } from '../../config.js';
 import { AppContext, createContext, type DeferredEmbeddings } from '../../context.js';
-import { runDocumentPass } from '../../ingest/background.js';
+import { runDocumentPass, type DocumentPassOptions } from '../../ingest/background.js';
 import { writeVector } from '../../ingest/embed-backfill.js';
 import { sync } from '../../ingest/sync.js';
 import { parseFrontmatter } from '../../markdown.js';
@@ -580,11 +580,11 @@ async function embedMissingChunks(ctx: AppContext, log?: (msg: string) => void):
   return totalWritten;
 }
 
-async function drain(ctx: AppContext, env: SystemEnv): Promise<Record<string, number>> {
+async function drain(ctx: AppContext, env: SystemEnv, passOpts: DocumentPassOptions = {}): Promise<Record<string, number>> {
   const totals = { passes: 0, processed: 0, failed: 0, calls: 0, callsFailed: 0, summaries: 0 };
   for (let i = 0; i < 2000; i++) {
     await env.quota.wait();
-    const pass = await runDocumentPass(ctx);
+    const pass = await runDocumentPass(ctx, passOpts);
     totals.passes++;
     totals.processed += pass.processed;
     totals.failed += pass.failed;
@@ -722,10 +722,12 @@ async function buildWorkspace(s: KnodeState, env: SystemEnv, group = 'knode'): P
       const before = prior ? await countsOf() : null;
       const t0 = Date.now();
       // sync is incremental: a resumed build indexes (and embeds) only what the earlier attempt had not
-      const synced = await sync(ctx, { datasources: false, onProgress: (m) => env.log(`knode sync: ${m}`) });
+      const synced = progress.done.includes('synced')
+        ? { indexed: 0 }
+        : await sync(ctx, { datasources: false, onProgress: (m) => env.log(`knode sync: ${m}`) });
       finish('synced');
       const tSync = Date.now() - t0;
-      const passes = await drain(deferChunkEmbeddings(ctx), env);
+      const passes = await drain(deferChunkEmbeddings(ctx), env, { pages: false });
       finish('extracted');
       const tPasses = Date.now() - t0 - tSync;
       let pages = progress.wikiPages ?? 0;
