@@ -1,6 +1,5 @@
-import fs from 'node:fs';
 import path from 'node:path';
-import { isolatedCopy, runAgent } from '../agent.js';
+import { readOnlyDir, runAgent } from '../agent.js';
 import type { StagedCorpus } from '../pack.js';
 import type { CorpusDoc } from '../types.js';
 import { recordAgent, SystemEnv, SystemUnderTest } from './types.js';
@@ -119,14 +118,12 @@ function grepArm(id: 'agent-grep' | 'agent-grep-catalog', label: string, catalog
     answers: true,
     async answer(task, prompt, env: SystemEnv) {
       await env.quota.wait();
-      // a fresh copy per question: nothing one session leaves behind reaches the next
-      const copy = isolatedCopy(env.staged.dir, 'corpus');
       // a repository is the session's working tree, as it is for a coding agent (docs/design/37 §3)
       const repo = catalog ? null : stagedRepository(env.staged);
       // the catalog of the documents staged now: an update batch's among them once it is applied
       const file = catalog ? catalogFile(env.staged.docs) : null;
+      const copy = readOnlyDir(env.staged.dir, 'corpus', file ? { extraFiles: { [file]: catalogText(env.staged.docs) } } : undefined);
       try {
-        if (file) fs.writeFileSync(path.join(copy.dir, file), catalogText(env.staged.docs));
         const has = file ? GREP_CATALOG_HAS(file) : repo ? GREP_HAS_REPOSITORY(repo) : GREP_HAS;
         const r = await runAgent({
           cwd: repo ? path.join(copy.dir, 'codebase', repo) : copy.dir,

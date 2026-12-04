@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isolatedCopy, linkTreeSync, runAgent } from '../agent.js';
+import { linkTreeSync, readOnlyDir, runAgent } from '../agent.js';
 import { listFiles } from '../pack.js';
 import { citationsIn } from '../prompts.js';
 import type { KnowledgeUnit } from '../types.js';
@@ -153,7 +153,7 @@ export function llmWiki(): SystemUnderTest {
     },
     async answer(task, prompt, env) {
       await env.quota.wait();
-      const copy = isolatedCopy(wikiDir(env), 'wiki');
+      const copy = readOnlyDir(wikiDir(env), 'wiki');
       try {
         const r = await runAgent({
           cwd: copy.dir,

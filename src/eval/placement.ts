@@ -61,3 +61,18 @@ export function withPieceTag<T>(tag: PieceTag, fn: () => Promise<T>): Promise<T>
 export function currentPieceTag(): PieceTag | null {
   return pieceTag.getStore() ?? null;
 }
+
+export interface CachedArchiveRef {
+  sha256: string;
+  bytes: number;
+}
+
+const archiveWave = new AsyncLocalStorage<Map<string, CachedArchiveRef>>();
+
+export function withArchiveWave<T>(fn: () => Promise<T>): Promise<T> {
+  return archiveWave.run(new Map(), fn);
+}
+
+export function currentArchiveWave(): Map<string, CachedArchiveRef> | null {
+  return archiveWave.getStore() ?? null;
+}

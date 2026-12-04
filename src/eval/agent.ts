@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -597,4 +598,56 @@ export function isolatedCopy(src: string, name = 'kb'): { dir: string; cleanup: 
   const dir = path.join(root, name);
   linkTreeSync(src, dir);
   return { dir, cleanup: cleanupLater };
+}
+
+interface SharedReadOnlySnapshot {
+  dir: string;
+  refs: number;
+  cleanup: () => void;
+}
+
+const sharedReadOnlySnapshots = new Map<string, SharedReadOnlySnapshot>();
+
+export function readOnlyDir(
+  src: string,
+  name = 'kb',
+  opts: { extraFiles?: Readonly<Record<string, string>> } = {},
+): { dir: string; cleanup: () => void } {
+  const extraEntries = opts.extraFiles ? Object.entries(opts.extraFiles).sort(([a], [b]) => a.localeCompare(b)) : [];
+  const scope = currentRemote<PackScope>();
+  if (extraEntries.length === 0 && scope?.leaves && scope.remote.remoteOnly) {
+    return { dir: src, cleanup: () => {} };
+  }
+  const extraHash = extraEntries.length > 0
+    ? crypto.createHash('sha1').update(JSON.stringify(extraEntries)).digest('hex')
+    : '';
+  const key = `${path.resolve(src)}\0${name}\0${extraHash}`;
+  let snap = sharedReadOnlySnapshots.get(key);
+  if (!snap || !fs.existsSync(snap.dir)) {
+    const { root, cleanup } = evalTempDir('ro');
+    const dir = path.join(root, name);
+    linkTreeSync(src, dir);
+    for (const [rel, content] of extraEntries) {
+      const target = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, content);
+    }
+    snap = { dir, refs: 0, cleanup };
+    sharedReadOnlySnapshots.set(key, snap);
+  }
+  snap.refs += 1;
+  const current = snap;
+  let released = false;
+  return {
+    dir: current.dir,
+    cleanup: () => {
+      if (released) return;
+      released = true;
+      current.refs -= 1;
+      if (current.refs <= 0) {
+        if (sharedReadOnlySnapshots.get(key) === current) sharedReadOnlySnapshots.delete(key);
+        current.cleanup();
+      }
+    },
+  };
 }

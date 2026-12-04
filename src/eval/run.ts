@@ -24,7 +24,7 @@ import { scoreGeneration } from './score/generation.js';
 import { scoreLists } from './score/lists.js';
 import { scoreKey, scoreUsage } from './score/usage.js';
 import { ChatBackend, ChatRequest, ClientBackend, CodexBackend, shimState, startShim } from './shim.js';
-import { currentRemote, withPieceTag, withRemote } from './placement.js';
+import { currentRemote, withArchiveWave, withPieceTag, withRemote } from './placement.js';
 import { judgeAgent, judgeFamily, queueRunId, PackScope, packMayLeave, PieceStuckError, PublishedChatBackend, RemoteEval, remoteJudgeClient, RunCancelledError } from './remote.js';
 import type { EvalFamily } from '../work/eval.js';
 import type { Placed } from './meter.js';
@@ -1361,7 +1361,7 @@ async function answerAll(
   if (!todo.length) return;
   progress(`[${env.pack.manifest.id}/${s.id}] answering ${todo.length} tasks${repeat > 1 ? ` (repeat ${repeat})` : ''}`);
   let done = 0;
-  await eachWithin(todo, typeof concurrency === 'number' ? () => concurrency : concurrency, async (task) => {
+  await withArchiveWave(() => eachWithin(todo, typeof concurrency === 'number' ? () => concurrency : concurrency, async (task) => {
     if (signal?.aborted) return;
     const key = answerKey(env.pack.manifest.id, s.id, task.id, fraction, seed, batch, repeat);
     // a repeat is asked under `<task>~r<n>`: its own meter tag and reply-cache key
@@ -1418,7 +1418,7 @@ async function answerAll(
     }
     store.putAnswer(rec);
     if (++done % 10 === 0) progress(`[${env.pack.manifest.id}/${s.id}] ${done}/${todo.length}`);
-  });
+  }));
 }
 
 function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {

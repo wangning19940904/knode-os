@@ -15,7 +15,7 @@ import { generateWiki } from '../../wiki/generate.js';
 import { refreshNavigationIfChanged } from '../../wiki/navigation.js';
 import { reconcileViews, type ReconcileStats } from '../../wiki/pages.js';
 import { refineWiki } from '../../wiki/refine.js';
-import { isolatedCopy, runAgent } from '../agent.js';
+import { readOnlyDir, runAgent } from '../agent.js';
 import { formatTag } from '../meter.js';
 import { currentRemote } from '../placement.js';
 import { listFiles } from '../pack.js';
@@ -696,7 +696,7 @@ async function buildWorkspace(s: KnodeState, env: SystemEnv, group = 'knode'): P
         fs.writeFileSync(path.join(s.ws, 'knode.config.json'), JSON.stringify(config, null, 2));
         // a build starts empty: on PostgreSQL the workspace's schema outlives its directory (an earlier, failed build)
         if (config.database.kind === 'postgres') await dropEvalWorkspace(s.ws, config.database);
-        fs.cpSync(env.staged.dir, path.join(s.ws, 'raw', 'docs'), { recursive: true });
+        await fs.promises.cp(env.staged.dir, path.join(s.ws, 'raw', 'docs'), { recursive: true });
       }
       // only the staged corpus: never a gold, holdout or task file of the pack (docs/design/35 D7)
       assertNoLeak(s.ws, env.pack.dir, 'after staging', env.pack.manifest.cutoff);
@@ -952,7 +952,7 @@ export function agentKnodeWiki(): SystemUnderTest {
     async answer(task, prompt, env) {
       const s = stateFor(env);
       await env.quota.wait();
-      const copy = isolatedCopy(path.join(s.ws, 'wiki'), 'wiki');
+      const copy = readOnlyDir(path.join(s.ws, 'wiki'), 'wiki');
       try {
         const r = await runAgent({
           cwd: copy.dir,

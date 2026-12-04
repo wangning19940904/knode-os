@@ -12,14 +12,14 @@ import { MCP_TOKEN_FILE } from '../server/mcp-http.js';
 import type { WorkerIdentity } from '../labeling/scheduler.js';
 import { WorkBroker } from '../work/broker.js';
 import type { EvalAgent, WorkTask } from '../work/broker.js';
-import { folderStamp, packFolder } from '../work/eval-archive.js';
+import { folderStampAsync, packFolderAsync } from '../work/eval-archive.js';
 import { EVAL_FAMILIES, EvalSource, machineOf } from '../work/eval.js';
 import type { EvalCallSpec, EvalEligible, EvalFamily, EvalOutcome, EvalRunStatus, EvalSessionAnswer, EvalSessionSpec, EvalSlotSeen, EvalSourceOptions, EvalSpec } from '../work/eval.js';
 import type { EvalKind } from '../work/kinds.js';
 import type { AgentRunOptions, AgentRunResult, ClosingOutcome } from './agent.js';
 import { AgentTrace, closingOf } from './agent.js';
 import type { LoadedPack } from './pack.js';
-import { currentPieceTag, notePlacement } from './placement.js';
+import { currentArchiveWave, currentPieceTag, notePlacement } from './placement.js';
 import type { PieceTag } from './placement.js';
 import type { QuotaGuard } from './quota.js';
 import type { ChatBackend, ChatRequest, ChatResult } from './shim.js';
@@ -478,32 +478,39 @@ export class ServeQueue implements EvalQueue {
   }
 
   private async upload(dir: string, signal: AbortSignal): Promise<{ sha256: string; bytes: number }> {
-    const stamp = folderStamp(dir);
+    const wave = currentArchiveWave();
+    const waveHit = wave?.get(dir);
+    if (waveHit && Date.now() - (this.heldAt.get(waveHit.sha256) ?? 0) < ARCHIVE_HELD_MS) return waveHit;
+    const stamp = await folderStampAsync(dir);
     let held = this.packed.get(dir);
-    let folder: ReturnType<typeof packFolder> | null = null;
+    let folder: Awaited<ReturnType<typeof packFolderAsync>> | null = null;
     if (held?.stamp !== stamp) {
       const byStamp = this.packedByStamp.get(stamp);
       if (byStamp) {
         held = { stamp, sha256: byStamp.sha256, bytes: byStamp.bytes };
       } else {
-        folder = packFolder(dir);
+        folder = await packFolderAsync(dir);
         held = { stamp, sha256: folder.sha256, bytes: folder.bytes };
         this.packedByStamp.set(stamp, { sha256: folder.sha256, bytes: folder.bytes });
       }
       this.packed.set(dir, held);
     }
     const at = { sha256: held.sha256, bytes: held.bytes };
-    if (Date.now() - (this.heldAt.get(at.sha256) ?? 0) < ARCHIVE_HELD_MS) return at;
+    if (Date.now() - (this.heldAt.get(at.sha256) ?? 0) < ARCHIVE_HELD_MS) {
+      wave?.set(dir, at);
+      return at;
+    }
     const head = await fetch(`${this.serveUrl}/eval/v1/archives/${at.sha256}`, { method: 'HEAD', headers: this.headers(false), signal });
     if (head.ok) {
       this.heldAt.set(at.sha256, Date.now());
+      wave?.set(dir, at);
       return at;
     }
     if (head.status !== 404) {
       if (finalRefusal(head.status)) throw new ServeRefusedError('archives', head.status, 'serve refused the archive check');
       throw new Error(`archive check failed: ${head.status}`);
     }
-    folder ??= packFolder(dir);
+    folder ??= await packFolderAsync(dir);
     if (folder.sha256 !== at.sha256) {
       this.packed.delete(dir);
       throw new Error(`${dir} changed while its archive was checked`);
@@ -513,6 +520,7 @@ export class ServeQueue implements EvalQueue {
     });
     if (res.ok) {
       this.heldAt.set(at.sha256, Date.now());
+      wave?.set(dir, at);
       return at;
     }
     const text = (await res.text()).slice(0, 200);
@@ -844,6 +852,10 @@ export class RemoteEval {
 
   hasLocal(family: EvalFamily): boolean {
     return this.local[family] > 0;
+  }
+
+  get remoteOnly(): boolean {
+    return this.queue.where === 'serve' && !this.hasLocal('codex') && !this.hasLocal('claude');
   }
 
   /**

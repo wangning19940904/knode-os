@@ -19,6 +19,8 @@ import zlib from 'node:zlib';
 
 const MAGIC = 'KPA1\n';
 const gzipAsync = promisify(zlib.gzip) as (data: Buffer, options: zlib.ZlibOptions) => Promise<Buffer>;
+const YIELD_EVERY_FILES = 512;
+const yieldTick = () => new Promise<void>((resolve) => setImmediate(resolve));
 /** Above these the folder is no agent's corpus. */
 export const ARCHIVE_MAX_BYTES = 2 * 1024 ** 3;
 export const ARCHIVE_MAX_FILES = 200_000;
@@ -41,6 +43,23 @@ function walk(root: string, rel = '', out: string[] = []): string[] {
     else if (entry.isFile()) out.push(p);
   }
   return out;
+}
+
+async function walkAsync(root: string): Promise<string[]> {
+  const out: string[] = [];
+  const dirs: string[] = [''];
+  let seen = 0;
+  while (dirs.length > 0) {
+    const rel = dirs.pop()!;
+    const entries = await fs.promises.readdir(path.join(root, rel), { withFileTypes: true });
+    for (const entry of entries) {
+      const relPath = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) dirs.push(relPath);
+      else if (entry.isFile()) out.push(relPath);
+      if (++seen % YIELD_EVERY_FILES === 0) await yieldTick();
+    }
+  }
+  return out.sort();
 }
 
 /**
@@ -85,6 +104,55 @@ export function packFolder(dir: string): PackedFolder {
   };
 }
 
+export async function packFolderAsync(dir: string): Promise<PackedFolder> {
+  const files = await walkAsync(dir);
+  if (files.length > ARCHIVE_MAX_FILES) throw new Error(`${dir}: ${files.length} files, more than an archive takes (${ARCHIVE_MAX_FILES})`);
+  const hash = crypto.createHash('sha256').update(MAGIC);
+  let bytes = Buffer.byteLength(MAGIC);
+  let total = 0;
+  for (let index = 0; index < files.length; index++) {
+    const rel = files[index]!;
+    const data = await fs.promises.readFile(path.join(dir, rel));
+    total += data.length;
+    if (total > ARCHIVE_MAX_BYTES) throw new Error(`${dir}: more than ${ARCHIVE_MAX_BYTES} bytes, more than an archive takes`);
+    const head = Buffer.from(`${JSON.stringify({ p: rel, n: data.length })}\n`);
+    hash.update(head).update(data);
+    bytes += head.length + data.length;
+    if ((index + 1) % YIELD_EVERY_FILES === 0) await yieldTick();
+  }
+  const sha256 = hash.digest('hex');
+  let gzip: Buffer | null = null;
+  const streamSync = (): Buffer => {
+    const parts: Buffer[] = [Buffer.from(MAGIC)];
+    for (const rel of files) {
+      const data = fs.readFileSync(path.join(dir, rel));
+      parts.push(Buffer.from(`${JSON.stringify({ p: rel, n: data.length })}\n`), data);
+    }
+    const raw = Buffer.concat(parts);
+    if (crypto.createHash('sha256').update(raw).digest('hex') !== sha256) throw new Error(`${dir} changed while it was packed`);
+    return raw;
+  };
+  const streamAsync = async (): Promise<Buffer> => {
+    const parts: Buffer[] = [Buffer.from(MAGIC)];
+    for (let index = 0; index < files.length; index++) {
+      const rel = files[index]!;
+      const data = await fs.promises.readFile(path.join(dir, rel));
+      parts.push(Buffer.from(`${JSON.stringify({ p: rel, n: data.length })}\n`), data);
+      if ((index + 1) % YIELD_EVERY_FILES === 0) await yieldTick();
+    }
+    const raw = Buffer.concat(parts);
+    if (crypto.createHash('sha256').update(raw).digest('hex') !== sha256) throw new Error(`${dir} changed while it was packed`);
+    return raw;
+  };
+  return {
+    sha256,
+    bytes,
+    files: files.length,
+    gzip: () => (gzip ??= zlib.gzipSync(streamSync(), { level: 6 })),
+    gzipped: async () => (gzip ??= await gzipAsync(await streamAsync(), { level: 6 })),
+  };
+}
+
 /**
  * What a folder's files are without reading them: every path with its size
  * and modification time. Two equal stamps are the same folder for packing; a
@@ -95,6 +163,18 @@ export function folderStamp(dir: string): string {
   for (const rel of walk(dir).sort()) {
     const st = fs.statSync(path.join(dir, rel));
     hash.update(`${rel}\0${st.size}\0${st.mtimeMs}\n`);
+  }
+  return hash.digest('hex');
+}
+
+export async function folderStampAsync(dir: string): Promise<string> {
+  const hash = crypto.createHash('sha256');
+  const files = await walkAsync(dir);
+  for (let index = 0; index < files.length; index++) {
+    const rel = files[index]!;
+    const st = await fs.promises.stat(path.join(dir, rel));
+    hash.update(`${rel}\0${st.size}\0${st.mtimeMs}\n`);
+    if ((index + 1) % YIELD_EVERY_FILES === 0) await yieldTick();
   }
   return hash.digest('hex');
 }

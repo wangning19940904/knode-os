@@ -4,7 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ServeQueue, ServeRefusedError } from '../src/eval/remote.js';
-import { folderStamp, packFolder, readArchive } from '../src/work/eval-archive.js';
+import { readOnlyDir } from '../src/eval/agent.js';
+import { withArchiveWave, withRemote } from '../src/eval/placement.js';
+import { folderStamp, folderStampAsync, packFolder, packFolderAsync, readArchive } from '../src/work/eval-archive.js';
 
 /**
  * A corpus folder goes to `serve` once (2026-11-22). The run of
@@ -96,6 +98,16 @@ describe('packFolder', () => {
     expect(folderStamp(dir)).toBe(one);
     fs.writeFileSync(path.join(dir, 'index.md'), 'longer index');
     expect(folderStamp(dir)).not.toBe(one);
+  });
+
+  it('async stamp and pack match their synchronous equivalents', async () => {
+    const dir = corpus();
+    expect(await folderStampAsync(dir)).toBe(folderStamp(dir));
+    const syncPacked = packFolder(dir);
+    const asyncPacked = await packFolderAsync(dir);
+    expect(asyncPacked.sha256).toBe(syncPacked.sha256);
+    expect(asyncPacked.bytes).toBe(syncPacked.bytes);
+    expect(readArchive(await asyncPacked.gzipped(), asyncPacked.sha256).map((e) => e.path)).toEqual(['docs/a.md', 'index.md']);
   });
 });
 
@@ -206,5 +218,48 @@ describe('a run uploads its corpus folder', () => {
     await expect(q.status('r1')).rejects.toBeInstanceOf(ServeRefusedError);
     expect((await q.status('r1')).offered).toBe(true);
     q.close();
+  });
+
+  it('skips repeated folder scans within one archive wave and re-stamps on the next wave', async () => {
+    const dir = corpus();
+    const q = new ServeQueue(url, 't');
+    const statSpy = vi.spyOn(fs.promises, 'stat');
+    await withArchiveWave(async () => {
+      const first = await q.archive(dir, signal());
+      const callsAfterFirst = statSpy.mock.calls.length;
+      expect(callsAfterFirst).toBeGreaterThan(0);
+      const second = await q.archive(dir, signal());
+      expect(second.sha256).toBe(first.sha256);
+      expect(statSpy.mock.calls.length).toBe(callsAfterFirst);
+    });
+    fs.writeFileSync(path.join(dir, 'docs', 'c.md'), 'updated doc');
+    const updated = await withArchiveWave(() => q.archive(dir, signal()));
+    expect(readArchive(held.get(updated.sha256)!, updated.sha256).map((e) => e.path)).toEqual(['docs/a.md', 'docs/c.md', 'index.md']);
+    q.close();
+  });
+});
+
+describe('readOnlyDir', () => {
+  it('reuses the source path directly in remote-only mode without copying', async () => {
+    const dir = corpus();
+    await withRemote({ leaves: true, remote: { remoteOnly: true } }, async () => {
+      const handle = readOnlyDir(dir, 'corpus');
+      expect(handle.dir).toBe(dir);
+      handle.cleanup();
+      expect(fs.existsSync(dir)).toBe(true);
+    });
+  });
+
+  it('shares one ref-counted snapshot locally and cleans up when the last reader finishes', () => {
+    const dir = corpus();
+    const first = readOnlyDir(dir, 'corpus', { extraFiles: { 'catalog.md': 'cat' } });
+    const second = readOnlyDir(dir, 'corpus', { extraFiles: { 'catalog.md': 'cat' } });
+    expect(first.dir).toBe(second.dir);
+    expect(first.dir).not.toBe(dir);
+    expect(fs.readFileSync(path.join(first.dir, 'catalog.md'), 'utf8')).toBe('cat');
+    first.cleanup();
+    expect(fs.existsSync(first.dir)).toBe(true);
+    second.cleanup();
+    expect(fs.existsSync(first.dir)).toBe(false);
   });
 });

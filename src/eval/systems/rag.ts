@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import type { EmbeddingProvider } from '../../ingest/embeddings.js';
-import { isolatedCopy, runAgent } from '../agent.js';
+import { readOnlyDir, runAgent } from '../agent.js';
 import { Bm25, Chunk, chunkDocs, rrf, VectorIndex } from '../retrieval.js';
 import { startServedTools, ToolHost } from '../toolhost.js';
 import { armBrief, GREP_HAS, agentMaxSteps } from './agents.js';
@@ -187,7 +187,7 @@ export function agentRag(): SystemUnderTest {
       if (!indexes.has(env.workDir)) await buildIndex(env);
       const host = await searchHost(env);
       await env.quota.wait();
-      const copy = isolatedCopy(env.staged.dir, 'corpus');
+      const copy = readOnlyDir(env.staged.dir, 'corpus');
       try {
         const r = await runAgent({
           cwd: copy.dir,
