@@ -2,8 +2,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { defaultConfig, defaultRoutedLlmConfig, KnodeConfig, LlmConnection, type SagSearchConfig } from '../../config.js';
-import { AppContext, createContext } from '../../context.js';
+import { AppContext, createContext, type DeferredEmbeddings } from '../../context.js';
 import { runDocumentPass } from '../../ingest/background.js';
+import { writeVector } from '../../ingest/embed-backfill.js';
 import { sync } from '../../ingest/sync.js';
 import { parseFrontmatter } from '../../markdown.js';
 import { ask, ASK_CONTEXT_CHARS, type AskResult } from '../../search/ask.js';
@@ -537,6 +538,48 @@ function resumableProgress(s: KnodeState, env: SystemEnv): BuildProgress | null 
   return index && index.workspace === path.resolve(s.ws) ? prior : null;
 }
 
+const DEFERRED_EMBEDDINGS: DeferredEmbeddings = { kick() {} };
+const FINAL_EMBED_BATCH = 64;
+const FINAL_EMBED_CONCURRENCY = 2;
+const FINAL_EMBED_PAGE_LIMIT = FINAL_EMBED_BATCH * FINAL_EMBED_CONCURRENCY * 4;
+
+/** Context that skips per-write chunk embeddings during multi-pass eval builds; flushed once at the end. */
+function deferChunkEmbeddings(ctx: AppContext): AppContext {
+  return { ...ctx, embeddings: DEFERRED_EMBEDDINGS };
+}
+
+/** Embed every chunk missing a vector for `ctx.embedder.model` in bounded concurrent batches. */
+async function embedMissingChunks(ctx: AppContext, log?: (msg: string) => void): Promise<number> {
+  const model = ctx.embedder.model;
+  let totalWritten = 0;
+  for (;;) {
+    const rows = await ctx.store.query<{ id: string; content: string }>(
+      `SELECT c.id, c.content FROM chunks c
+       LEFT JOIN embeddings e ON e.chunk_id = c.id AND e.model = $1
+       WHERE e.chunk_id IS NULL
+       ORDER BY c.document_id, c.seq
+       LIMIT ${FINAL_EMBED_PAGE_LIMIT}`,
+      [model],
+    );
+    if (rows.length === 0) break;
+    const slices: { id: string; content: string }[][] = [];
+    for (let offset = 0; offset < rows.length; offset += FINAL_EMBED_BATCH) slices.push(rows.slice(offset, offset + FINAL_EMBED_BATCH));
+    let roundWritten = 0;
+    let nextSlice = 0;
+    await Promise.all(Array.from({ length: Math.min(FINAL_EMBED_CONCURRENCY, slices.length) }, async () => {
+      while (nextSlice < slices.length) {
+        const slice = slices[nextSlice++];
+        const vecs = await ctx.embedder.embed(slice.map((row) => row.content));
+        for (let idx = 0; idx < slice.length; idx++) if (vecs[idx] && (await writeVector(ctx.store, slice[idx].id, model, vecs[idx]))) roundWritten++;
+      }
+    }));
+    totalWritten += roundWritten;
+    if (roundWritten === 0) break;
+  }
+  if (totalWritten > 0) log?.(`knode embed: ${totalWritten} deferred wiki/doc chunks embedded`);
+  return totalWritten;
+}
+
 async function drain(ctx: AppContext, env: SystemEnv): Promise<Record<string, number>> {
   const totals = { passes: 0, processed: 0, failed: 0, calls: 0, callsFailed: 0, summaries: 0 };
   for (let i = 0; i < 2000; i++) {
@@ -682,7 +725,7 @@ async function buildWorkspace(s: KnodeState, env: SystemEnv, group = 'knode'): P
       const synced = await sync(ctx, { datasources: false, onProgress: (m) => env.log(`knode sync: ${m}`) });
       finish('synced');
       const tSync = Date.now() - t0;
-      const passes = await drain(ctx, env);
+      const passes = await drain(deferChunkEmbeddings(ctx), env);
       finish('extracted');
       const tPasses = Date.now() - t0 - tSync;
       let pages = progress.wikiPages ?? 0;
@@ -699,12 +742,13 @@ async function buildWorkspace(s: KnodeState, env: SystemEnv, group = 'knode'): P
       }
       // the generated pages are searchable too, as in a live workspace
       await sync(ctx, { datasources: false, llmGraph: false });
+      const embedded = await embedMissingChunks(ctx, (m) => env.log(m));
       readPageSources(s);
       const { queued: _queued, ...counts } = await countsOf();
       return {
         kbDir: s.ws,
         notes: {
-          ...counts, database: describeDatabase(ctx.config.database), ...(index.schema ? { schema: index.schema } : {}), ...passes, passConcurrency: ctx.config.extraction.concurrency, judgeConcurrency: ctx.config.review?.directConcurrency ?? 1, passBatch: ctx.config.extraction.batchSize, wikiPages: pages, refined, indexed: synced.indexed, stageMs: { sync: tSync, documentPasses: tPasses, wiki: Date.now() - t0 - tSync - tPasses },
+          ...counts, database: describeDatabase(ctx.config.database), ...(index.schema ? { schema: index.schema } : {}), ...passes, passConcurrency: ctx.config.extraction.concurrency, judgeConcurrency: ctx.config.review?.directConcurrency ?? 1, passBatch: ctx.config.extraction.batchSize, wikiPages: pages, refined, indexed: synced.indexed, embedded, stageMs: { sync: tSync, documentPasses: tPasses, wiki: Date.now() - t0 - tSync - tPasses },
           // a resumed build: what the earlier attempts had done, and what this one found already there
           ...(prior ? { resumed: { startedAt: prior.startedAt, attempt: progress.attempts, phasesDone: prior.done, before } } : {}),
           ...(s.placement ? { workspace: path.resolve(s.ws) } : {}),
@@ -824,9 +868,11 @@ export function askSystem(id: string, label: string, tuning: AskTuning): SystemU
       try {
         fs.cpSync(env.staged.dir, path.join(s.ws, 'raw', 'docs'), { recursive: true });
         assertNoLeak(s.ws, env.pack.dir, `after update batch ${batch ?? ''}`.trim());
-        await sync(ctx, { datasources: false });
-        await drain(ctx, env);
-        await reviewLikeServe(ctx, env);
+        const deferredCtx = deferChunkEmbeddings(ctx);
+        await sync(deferredCtx, { datasources: false });
+        await drain(deferredCtx, env);
+        await reviewLikeServe(deferredCtx, env);
+        await embedMissingChunks(ctx, (m) => env.log(m));
         readPageSources(s);
       } catch (err) {
         setState(s, (e) => ({ ...e, state: 'failed', error: `update ${batch ?? ''}: ${(err instanceof Error ? err.message : String(err)).slice(0, 500)}` }));

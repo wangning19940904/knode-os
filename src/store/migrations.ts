@@ -1128,6 +1128,15 @@ CREATE OR REPLACE VIEW v_table_facts AS
   FROM table_facts f LEFT JOIN table_label_keys k ON k.label_key = f.label_key;
 `;
 
+// v23: corpus-page query indexes — prefix lookup in `familyOf` (`lower(name) LIKE ...`)
+// and dated-claim range lookup in `timeline.plan` (`COALESCE(event_at, valid_from)`).
+const V23_CORPUS_INDEXES = `
+CREATE INDEX IF NOT EXISTS entities_live_lower_name_idx
+  ON entities (lower(name) text_pattern_ops) WHERE tx_to IS NULL AND canonical_id IS NULL;
+CREATE INDEX IF NOT EXISTS claims_live_dated_idx
+  ON claims (COALESCE(event_at, valid_from)) WHERE tx_to IS NULL AND canonical_id IS NULL AND COALESCE(event_at, valid_from) IS NOT NULL;
+`;
+
 export const MIGRATIONS: Migration[] = [
   { version: 1, name: 'baseline', up: async (q) => execScript(q, V1_BASELINE) },
   {
@@ -1168,6 +1177,7 @@ export const MIGRATIONS: Migration[] = [
   { version: 20, name: 'relation-source', up: async (q) => execScript(q, V20_RELATION_SOURCE) },
   { version: 21, name: 'claim-rekey', up: async (q) => execScript(q, V21_CLAIM_REKEY) },
   { version: 22, name: 'table-facts', up: async (q) => execScript(q, V22_TABLE_FACTS) },
+  { version: 23, name: 'corpus-query-indexes', up: async (q) => execScript(q, V23_CORPUS_INDEXES) },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

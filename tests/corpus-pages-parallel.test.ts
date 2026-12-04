@@ -5,7 +5,8 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { AppContext, createContext } from '../src/context.js';
 import { sync } from '../src/ingest/sync.js';
 import { ensureCorpusPages, ensureMentionPages } from '../src/wiki/corpus.js';
-import { ensureEntityStubs } from '../src/wiki/pages.js';
+import { datedClaimCounts, timelineCountHint } from '../src/wiki/corpus-views.js';
+import { ensureEntityStubs, GENERATORS } from '../src/wiki/pages.js';
 import type { EmbeddingProvider } from '../src/ingest/embeddings.js';
 
 /**
@@ -84,6 +85,60 @@ describe('mention pages planned ahead', () => {
     // the small caps did cap: the guard was exercised, not just the easy case
     expect(seen.length).toBeGreaterThan(0);
   }, 300_000);
+
+  it('reuses speculative plans after cumulative writes exceed cap when per-plan delta stays under cap', async () => {
+    const ctx = await workspace('speculative-delta');
+    const entities = (await ctx.store.query<{ id: string }>(`SELECT id FROM entities WHERE tx_to IS NULL ORDER BY id`)).map((e) => e.id);
+    let planLookups = 0;
+    const origQuery = ctx.store.query.bind(ctx.store);
+    const countingStore = Object.assign(Object.create(ctx.store), {
+      query: <T>(sql: string, params?: unknown[]) => {
+        if (sql.includes('SELECT id, name, type, aliases, fold_sha, wiki_path, canonical_id FROM entities WHERE id = $1')) planLookups++;
+        return origQuery<T>(sql, params);
+      },
+    });
+    // the 12 mention pages write ~56 wiki chunks total (4-6 per page); with width=2 and cap=80,
+    // cumulative scanned+added exceeds 80 midway through the pass, while
+    // scanned + addedSinceStart stays under 80 so every speculative plan is reused once
+    const written = await ensureMentionPages({ ...ctx, store: countingStore }, {
+      planConcurrency: 2,
+      mentionScanChunks: 80,
+      focus: { entities, claims: [] },
+      maxMentions: 50,
+    });
+    expect(written.length).toBeGreaterThanOrEqual(6);
+    expect(planLookups).toBe(written.length);
+  }, 120_000);
+
+  it('timeline plan with precomputed timelineCountHint matches unhinted plan without count(*) queries', async () => {
+    const ctx = await workspace('timeline-hint');
+    fs.writeFileSync(path.join(ctx.dataDir, 'raw/docs/reports/dated.md'), `---
+title: Dated Events
+claims:
+  - { subject: Gemini, type: event, statement: Gemini milestone one, eventDate: "2021-02-10" }
+  - { subject: Gemini, type: event, statement: Gemini milestone two, eventDate: "2024-06-15" }
+---
+Dated milestones for Gemini.
+`);
+    await sync(ctx, { llmGraph: false });
+    const years = await datedClaimCounts(ctx.store);
+    const hint = { timelineCounts: timelineCountHint(years) };
+    let countQueries = 0;
+    const origQuery = ctx.store.query.bind(ctx.store);
+    const countingStore = Object.assign(Object.create(ctx.store), {
+      query: <T>(sql: string, params?: unknown[]) => {
+        if (sql.includes('SELECT count(*)::int AS n FROM claims')) countQueries++;
+        return origQuery<T>(sql, params);
+      },
+    });
+    const gen = GENERATORS.timeline;
+    for (const pagePath of ['wiki/timelines/all.md', 'wiki/timelines/2020s.md', 'wiki/timelines/2024.md']) {
+      const plain = await gen.plan(ctx, pagePath);
+      const hinted = await gen.plan({ ...ctx, store: countingStore }, pagePath, hint);
+      expect(hinted).toEqual(plain);
+    }
+    expect(countQueries).toBe(0);
+  }, 120_000);
 });
 
 /** The embedder, counting its calls and the texts they carried. */

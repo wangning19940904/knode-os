@@ -31,22 +31,50 @@ MAX_TOKENS = 8192
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=12020)
-    ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--batch", type=int, default=8)
+    ap.add_argument("--max-batch-tokens", type=int, default=6144)
+    ap.add_argument("--fp32", action="store_true")
     args = ap.parse_args()
 
     device = "mps" if torch.backends.mps.is_available() else "cpu"
     tokenizer = AutoTokenizer.from_pretrained(MODEL)
-    model = AutoModel.from_pretrained(MODEL).to(device).eval()
+    dtype = torch.float16 if (device == "mps" and not args.fp32) else torch.float32
+    model = AutoModel.from_pretrained(MODEL).to(device=device, dtype=dtype).eval()
     lock = threading.Lock()
 
+    with torch.inference_mode():
+        warm = tokenizer(["warmup"], padding=True, truncation=True, max_length=64, return_tensors="pt").to(device)
+        _ = model(**warm).last_hidden_state[:, 0]
+        if device == "mps":
+            torch.mps.synchronize()
+
     def embed(texts):
-        out = []
-        for i in range(0, len(texts), args.batch):
-            batch = tokenizer(texts[i:i + args.batch], padding=True, truncation=True, max_length=MAX_TOKENS, return_tensors="pt").to(device)
-            with lock, torch.no_grad():
+        if not texts:
+            return [], 0
+        encoded = tokenizer(texts, truncation=True, max_length=MAX_TOKENS, add_special_tokens=True)
+        ids_list = encoded["input_ids"]
+        total_tokens = int(sum(len(ids) for ids in ids_list))
+        order = sorted(range(len(texts)), key=lambda idx: len(ids_list[idx]))
+        groups = []
+        current = []
+        for idx in order:
+            item_len = len(ids_list[idx])
+            if current and (len(current) >= args.batch or (len(current) + 1) * item_len > args.max_batch_tokens):
+                groups.append(current)
+                current = [idx]
+            else:
+                current.append(idx)
+        if current:
+            groups.append(current)
+        out = [None] * len(texts)
+        for group in groups:
+            batch = tokenizer.pad({"input_ids": [ids_list[idx] for idx in group]}, padding=True, return_tensors="pt").to(device)
+            with lock, torch.inference_mode():
                 cls = model(**batch).last_hidden_state[:, 0]
-                out.extend(torch.nn.functional.normalize(cls.float(), dim=-1).cpu().tolist())
-        return out, int(sum(len(ids) for ids in tokenizer(texts)["input_ids"]))
+                vecs = torch.nn.functional.normalize(cls.float(), dim=-1).cpu().tolist()
+            for idx, vec in zip(group, vecs):
+                out[idx] = vec
+        return out, total_tokens
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):  # quiet
@@ -79,7 +107,10 @@ def main() -> None:
                 self.reply(500, {"error": {"message": str(err)}})
 
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+        class EmbeddingServer(ThreadingHTTPServer):
+            request_queue_size = 256
+
+        server = EmbeddingServer(("127.0.0.1", args.port), Handler)
     except OSError as err:
         sys.exit(f"port {args.port} is taken: {err}")
     print(f"bge-m3 on http://127.0.0.1:{args.port}/v1 ({device})", flush=True)

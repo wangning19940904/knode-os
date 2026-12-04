@@ -180,9 +180,10 @@ describe('a resumed run continues a knode build an outage stopped', () => {
     expect(notes.resumed.before.chunks).toBeGreaterThan(0);
     expect(notes.resumed.before.entities).toBeGreaterThan(0);
     expect(notes.resumed.before.queued).toBe(0);
-    // indexed again: only what the failed sync never reached (the generated pages), not the corpus the first attempt indexed
-    expect(notes.indexed).toBeGreaterThan(0);
+    // indexed again: at most what the failed attempt never reached (never the corpus the first attempt indexed);
+    // deferred wiki chunk embeddings are flushed on resume
     expect(notes.indexed).toBeLessThan(notes.resumed.before.documents / 2);
+    expect((notes.indexed as number) + (notes.embedded as number)).toBeGreaterThan(0);
     expect(notes.processed).toBe(0);
     expect(notes.calls).toBe(0);
     expect(progressOf()).toMatchObject({ attempts: 2, done: ['synced', 'extracted', 'wiki', 'refined'] });

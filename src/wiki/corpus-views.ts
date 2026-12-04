@@ -405,7 +405,29 @@ export async function datedClaimCounts(store: Store): Promise<Map<string, { n: n
  * are one page, and "list the laws by their last amendment" one page's read. The boundaries are the calendar's, so a new claim moves
  * no other claim to another page unless it tips its period over the limit.
  */
-export function timelinePeriods(years: Awaited<ReturnType<typeof datedClaimCounts>>): { period: string; n: number; first: string; last: string }[] {
+export type DatedClaimCounts = Awaited<ReturnType<typeof datedClaimCounts>>;
+
+export interface TimelineCountHint {
+  total: number;
+  decades: ReadonlyMap<string, number>;
+  years: DatedClaimCounts;
+}
+
+/** Precomputed period counts from `datedClaimCounts` so `timeline.plan` avoids repeating `SELECT count(*)` per page. */
+export function timelineCountHint(years: DatedClaimCounts): TimelineCountHint {
+  let total = 0;
+  const decades = new Map<string, number>();
+  for (const [yearKey, stats] of years) {
+    total += stats.n;
+    if (/^\d{4}$/.test(yearKey)) {
+      const decadeKey = `${yearKey.slice(0, 3)}0s`;
+      decades.set(decadeKey, (decades.get(decadeKey) ?? 0) + stats.n);
+    }
+  }
+  return { total, decades, years };
+}
+
+export function timelinePeriods(years: DatedClaimCounts): { period: string; n: number; first: string; last: string }[] {
   const decades = new Map<string, { n: number; first: string; last: string; years: string[] }>();
   for (const [y, v] of years) {
     const key = `${y.slice(0, 3)}0s`;
@@ -466,10 +488,13 @@ const timeline: PageGenerator = {
   version: 1,
   llm: false,
   mode: 'file',
-  async plan(ctx, pagePath) {
+  async plan(ctx, pagePath, hint) {
     const period = path.posix.basename(pagePath, '.md');
     const range = periodRange(period);
     if (!range) return null;
+    const rawHint = hint?.timelineCounts as TimelineCountHint | undefined;
+    const periodYear = range.grain === 'all' ? 100 : Number(period.slice(0, 4));
+    const counts = rawHint && periodYear >= 100 ? rawHint : undefined;
     const { start, end } = range;
     const dated = `COALESCE(cl.event_at, cl.valid_from)`;
     const count = async (from: string, to: string) => (await ctx.store.query<{ n: number }>(
@@ -477,18 +502,29 @@ const timeline: PageGenerator = {
       [from, to],
     ))[0].n;
     // the page exists at the coarsest grain that fits (`timelinePeriods`); at any other it is archived
-    const everything = await ctx.store.query<{ n: number }>(
-      `SELECT count(*)::int AS n FROM claims cl WHERE cl.tx_to IS NULL AND cl.canonical_id IS NULL AND ${dated} IS NOT NULL`,
-    );
-    const fitsOne = everything[0].n <= TIMELINE_PAGE_CLAIMS;
+    const allCount = counts
+      ? counts.total
+      : (await ctx.store.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM claims cl WHERE cl.tx_to IS NULL AND cl.canonical_id IS NULL AND ${dated} IS NOT NULL`,
+        ))[0].n;
+    const fitsOne = allCount <= TIMELINE_PAGE_CLAIMS;
     if ((range.grain === 'all') !== fitsOne) return null;
-    const inDecade = range.grain === 'all' ? everything[0].n : await count(...range.decade);
+    const decadeKey = `${period.slice(0, 3)}0s`;
+    const yearKey = period.slice(0, 4);
+    const inDecade = range.grain === 'all' ? allCount : counts ? (counts.decades.get(decadeKey) ?? 0) : await count(...range.decade);
     if (range.grain === 'decade' && inDecade > TIMELINE_PAGE_CLAIMS) return null;
+    let inYear: number | undefined;
     if (range.grain === 'year' || range.grain === 'month') {
       if (inDecade <= TIMELINE_PAGE_CLAIMS) return null;
-      const inYear = await count(...range.year!);
+      inYear = counts ? (counts.years.get(yearKey)?.n ?? 0) : await count(...range.year!);
       if ((range.grain === 'year') !== (inYear <= TIMELINE_PAGE_CLAIMS)) return null;
     }
+    const hintedTotal = !counts ? undefined
+      : range.grain === 'all' ? allCount
+      : range.grain === 'decade' ? inDecade
+      : range.grain === 'year' ? (inYear ?? 0)
+      : (counts.years.get(yearKey)?.months.get(period) ?? 0);
+    if (hintedTotal === 0) return null;
     const window = range.grain === 'all' ? `${dated} IS NOT NULL AND $1::text IS NOT NULL AND $2::text IS NOT NULL` : `${dated} >= $1::timestamptz AND ${dated} < $2::timestamptz`;
     const claims = await ctx.store.query<TimelineClaim>(
       `SELECT cl.id, cl.statement, cl.status, cl.kind, cl.event_at, cl.valid_from, cl.superseded_by, cl.fold_sha, s.key AS path,
@@ -499,7 +535,7 @@ const timeline: PageGenerator = {
       [start, end, TIMELINE_PAGE_CLAIMS],
     );
     if (claims.length === 0) return null;
-    const total = range.grain === 'all' ? everything[0].n : await count(start, end);
+    const total = hintedTotal !== undefined ? hintedTotal : range.grain === 'all' ? allCount : await count(start, end);
     return {
       deps: claims.map((c) => ({ kind: 'claim' as const, id: c.id, sha: c.fold_sha })),
       inputsSha: sha16(['timeline@1', period, total, claims.map((c) => [c.fold_sha, c.superseded_by, c.path, c.subject, c.subject_page])]),
@@ -548,8 +584,9 @@ const timelinesIndex: PageGenerator = {
   version: 1,
   llm: false,
   mode: 'region',
-  async plan(ctx) {
-    const years = await datedClaimCounts(ctx.store);
+  async plan(ctx, _pagePath, hint) {
+    const hintCounts = hint?.timelineCounts as TimelineCountHint | undefined;
+    const years = hintCounts ? hintCounts.years : await datedClaimCounts(ctx.store);
     const periods = timelinePeriods(years);
     if (periods.length === 0) return null;
     const rows = periods.map((p) => (p.period.length === 7 ? { ...p, first: null, last: null } : p));

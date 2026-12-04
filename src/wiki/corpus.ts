@@ -2,7 +2,7 @@ import path from 'node:path';
 import { Store } from '../store/db.js';
 import { toDateString } from '../store/temporal.js';
 import {
-  datedClaimCounts, DISAGREEMENTS_PAGE, disagreements, extendsName, MENTION_BROAD_CORPUS, MENTION_BROAD_SHARE, MENTION_MIN_DOCS, MENTION_SCAN_CHUNKS, planMentionPage, rootsOf, timelinePeriods, usableName,
+  datedClaimCounts, DISAGREEMENTS_PAGE, disagreements, extendsName, MENTION_BROAD_CORPUS, MENTION_BROAD_SHARE, MENTION_MIN_DOCS, MENTION_SCAN_CHUNKS, planMentionPage, rootsOf, timelineCountHint, timelinePeriods, usableName,
 } from './corpus-views.js';
 import { pageEmbeddingBatch, PagePlan, PagesContext, regeneratePage, restoreArchived, splitPagePath } from './pages.js';
 
@@ -44,13 +44,19 @@ async function livePages(store: Store, kind: string): Promise<string[]> {
 }
 
 /** Write (or bring up to date) each path; returns the ones written. */
-async function writeAll(ctx: PagesContext, paths: string[], kind: Parameters<typeof regeneratePage>[2], actor: string): Promise<string[]> {
+async function writeAll(
+  ctx: PagesContext,
+  paths: string[],
+  kind: Parameters<typeof regeneratePage>[2],
+  actor: string,
+  hint?: Record<string, unknown>,
+): Promise<string[]> {
   const written: string[] = [];
   // the pages' chunks embedded together once they are written (pageEmbeddingBatch)
   const batch = pageEmbeddingBatch(ctx);
   for (const p of paths) {
     restoreArchived(ctx.dataDir, p);
-    if ((await regeneratePage(batch.ctx, p, kind, { actor })) === 'regenerated') {
+    if ((await regeneratePage(batch.ctx, p, kind, { actor, hint })) === 'regenerated') {
       written.push(p);
       batch.wrote(p);
     }
@@ -68,6 +74,7 @@ async function writeAll(ctx: PagesContext, paths: string[], kind: Parameters<typ
 export async function ensureTimelines(ctx: PagesContext, opts: CorpusPassOptions = {}): Promise<string[]> {
   const actor = opts.actor ?? 'wiki';
   const years = await datedClaimCounts(ctx.store);
+  const hint = { timelineCounts: timelineCountHint(years) };
   const wanted = timelinePeriods(years).map((p) => `wiki/timelines/${p.period}.md`);
   let paths = wanted;
   if (opts.focus) {
@@ -85,15 +92,15 @@ export async function ensureTimelines(ctx: PagesContext, opts: CorpusPassOptions
     };
     paths = wanted.filter((p) => days.some((d) => covers(p, d)));
   }
-  const written = await writeAll(ctx, paths, 'timeline', actor);
+  const written = await writeAll(ctx, paths, 'timeline', actor, hint);
   // a year split into months: its page goes (plan returns null), and the other way round
   for (const p of await livePages(ctx.store, 'timeline')) {
     // a focused pass re-plans the stale pages near what it wrote; a full pass all of them
     if (!wanted.includes(p) && (!opts.focus || paths.length > 0)) {
-      await regeneratePage(ctx, p, 'timeline', { actor });
+      await regeneratePage(ctx, p, 'timeline', { actor, hint });
     }
   }
-  await regeneratePage(ctx, 'wiki/timelines/index.md#timelines', 'timelines_index', { actor });
+  await regeneratePage(ctx, 'wiki/timelines/index.md#timelines', 'timelines_index', { actor, hint });
   return written;
 }
 
@@ -210,18 +217,20 @@ async function writeMentions(ctx: PagesContext, paths: string[], actor: string, 
   const cap = opts.mentionScanChunks ?? MENTION_SCAN_CHUNKS;
   const planOpts = { scanChunks: cap };
   const ahead: (Promise<{ plan: PagePlan | null; scanned: number }> | undefined)[] = new Array(paths.length);
+  const startedAt: number[] = new Array(paths.length);
   let next = 0;
+  let added = 0;
   // a window of plans in flight ahead of the write: each write starts the plan `width` places further on
   const start = () => {
     if (width === 1 || next >= paths.length) return;
     const i = next++;
+    startedAt[i] = added;
     ahead[i] = planMentionPage(ctx, paths[i], planOpts);
     // a failed plan is made again at its write, where its error surfaces as it always did
     ahead[i]!.catch(() => {});
   };
   for (let k = 0; k < width; k++) start();
   const written: string[] = [];
-  let added = 0;
   // the pages' chunks embedded together once they are written (pageEmbeddingBatch): a plan reads no vector
   const batch = pageEmbeddingBatch(ctx);
   for (let i = 0; i < paths.length; i++) {
@@ -230,7 +239,8 @@ async function writeMentions(ctx: PagesContext, paths: string[], actor: string, 
     const early = await ahead[i]?.catch(() => null);
     ahead[i] = undefined;
     start();
-    const plan = early && early.scanned + added < cap ? early.plan : (await planMentionPage(ctx, p, planOpts)).plan;
+    const addedSinceStart = added - (startedAt[i] ?? 0);
+    const plan = early && early.scanned + addedSinceStart < cap ? early.plan : (await planMentionPage(ctx, p, planOpts)).plan;
     const outcome = await regeneratePage(batch.ctx, p, 'mentions', { actor, plan });
     if (outcome === 'regenerated') {
       written.push(p);
