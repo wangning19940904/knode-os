@@ -158,6 +158,10 @@ export interface RunOptions {
    * take the judge's calls give (none by default; 2 for an old command line).
    */
   judgeConcurrency?: number;
+  /** Automatic retries for a failed non-cancelled task answer before recording an error (default 2; 0 disables). */
+  answerRetries?: number;
+  /** Base backoff delay (ms) before retrying a failed answer (default 1500; tests may set 0). */
+  answerRetryDelayMs?: number;
   /** Packs worked on at once (each builds and answers on its own; the shim's slots bound the model calls). */
   packConcurrency?: number;
   quota?: boolean;
@@ -722,6 +726,29 @@ export async function runEval(opts: RunOptions): Promise<RunResult> {
     const tasksByKey = new Map<string, Task>();
     const corpusDocs = new Map<string, Set<string>>();
     const citing = new Set<string>();
+    const answerRetries = Math.max(0, Math.trunc(opts.answerRetries ?? 2));
+    const answerRetryDelayMs = Math.max(0, Math.trunc(opts.answerRetryDelayMs ?? 1_500));
+    const streamScoring = !opts.skipScoring && (opts.judgeDecoys ?? 0) === 0 && (opts.judgeAudit ?? AUDIT_DEFAULT_SHARE) === 0;
+    let scoreChain: Promise<void> = Promise.resolve();
+    let scoreError: unknown = null;
+    let scorePending = false;
+    const triggerStreamScoring = () => {
+      if (!streamScoring || stop.signal.aborted || scorePending || scoreError !== null) return;
+      scorePending = true;
+      scoreChain = scoreChain.then(async () => {
+        scorePending = false;
+        if (stop.signal.aborted || scoreError !== null) return;
+        try {
+          await scoreAnswers(store, judge, { tasks: tasksByKey, corpusDocs, citing, decoys: { perPack: 0, seed } }, progress, meter);
+        } catch (err) {
+          if (err instanceof PieceStuckError) {
+            progress('streaming scoring paused: a judge call is stuck');
+            return;
+          }
+          scoreError = err;
+        }
+      });
+    };
 
     // a run stopped by a signal takes down what it started and the temp directories it holds;
     // one killed outright leaves them for the next run's sweep
@@ -809,7 +836,7 @@ export async function runEval(opts: RunOptions): Promise<RunResult> {
       const repeatPool = repeated.some(isAgent) ? agentTasks : allTasks;
       const repeatSample = repeatSampleOf(repeatPool, opts.repeatSample, seed);
 
-      for (const [group, members] of groups) {
+      const runGroupInitial = async (group: string, members: SystemUnderTest[]) => {
         const env: SystemEnv = {
           runId: meta.id,
           pack,
@@ -825,13 +852,19 @@ export async function runEval(opts: RunOptions): Promise<RunResult> {
         };
         if (!(await buildGroup(store, meter, env, group, members, fraction, seed, progress, stop.signal))) {
           failed.add(group);
-          continue;
+          return;
         }
         for (const s of members) {
           for (const other of members) if (other !== s) await other.release?.(env);
           const tasks = (isAgent(s) ? agentTasks : allTasks).filter((t) => t.suite !== 'learning');
-          for (let r = 1; r <= repeatsOf(s); r++) await answerAll(store, meter, env, s, repeatedTasks(tasks, r, repeatSample), fraction, seed, concurrencyFor(s, leaves), progress, undefined, r, stop.signal);
-          if (learning) await answerAll(store, meter, env, s, learning.before, fraction, seed, () => 1, progress, undefined, 1, stop.signal);
+          for (let r = 1; r <= repeatsOf(s); r++) {
+            await answerAll(store, meter, env, s, repeatedTasks(tasks, r, repeatSample), fraction, seed, concurrencyFor(s, leaves), progress, undefined, r, stop.signal, { retries: answerRetries, retryDelayMs: answerRetryDelayMs });
+            triggerStreamScoring();
+          }
+          if (learning) {
+            await answerAll(store, meter, env, s, learning.before, fraction, seed, () => 1, progress, undefined, 1, stop.signal, { retries: answerRetries, retryDelayMs: answerRetryDelayMs });
+            triggerStreamScoring();
+          }
           await retrieveAll(store, env, s, allTasks, fraction, seed, stop.signal);
         }
         // generated knowledge, once per build
@@ -850,7 +883,8 @@ export async function runEval(opts: RunOptions): Promise<RunResult> {
           }
         }
         for (const s of members) await s.release?.(env);
-      }
+      };
+      await Promise.all([...groups].map(([group, members]) => runGroupInitial(group, members)));
 
       // update batches, in order and cumulatively up to the last one a task asks after: apply each to the
       // staged corpus, let every system that can update (its cost recorded per batch), then ask that batch's tasks
@@ -860,8 +894,8 @@ export async function runEval(opts: RunOptions): Promise<RunResult> {
         const files = stageUpdate(pack, staged, batch);
         for (const f of files) corpusDocs.get(pack.manifest.id)!.add(f);
         const tasks = updateTasks.filter((t) => t.afterUpdate === batch);
-        for (const [group, members] of groups) {
-          if (failed.has(group)) continue;
+        const runGroupBatch = async (group: string, members: SystemUnderTest[]) => {
+          if (failed.has(group)) return;
           const env: SystemEnv = { runId: meta.id, pack, staged, workDir: store.workDir(pack.manifest.id, group), shim: packShim, meter, quota, models, log: (m) => progress(`[${pack.manifest.id}/${group}] ${m}`), database, ...(rootPlace ? { evalRoot: rootPlace } : {}) };
           const updater = members.find((s) => s.update);
           const key = recordKey('update', pack.manifest.id, group, batch, fraction, seed);
@@ -881,7 +915,7 @@ export async function runEval(opts: RunOptions): Promise<RunResult> {
             if (remote.stuckFor(stuckMark, group).length || (error && /^cancelled:/.test(error))) {
               progress(`[${pack.manifest.id}/${group}] update ${batch} left for a resume: ${error && /^cancelled:/.test(error) ? 'its session was cancelled' : 'a piece of it is stuck'}`);
               failed.add(group);
-              continue;
+              return;
             }
             store.putBuild({ key, pack: pack.manifest.id, system: `${group}@${batch}`, ok, error, ms: Date.now() - t0, usage: meter.usage((e) => e.system === group, mark), stages: meter.stages(group, mark), bytes: 0, notes: { batch, files: files.length, tasks: tasks.length }, at: new Date().toISOString(), ...where(meter.placement((e) => e.system === group, mark)) });
           } else {
@@ -891,11 +925,18 @@ export async function runEval(opts: RunOptions): Promise<RunResult> {
           const batchSample = repeatSampleOf(tasks, opts.repeatSample, seed);
           for (const s of members) {
             const own = (isAgent(s) && agentUpdates ? tasks.filter((t) => agentUpdates.has(t.id)) : tasks).filter((t) => t.suite !== 'learning');
-            for (let r = 1; r <= repeatsOf(s); r++) await answerAll(store, meter, env, s, repeatedTasks(own, r, batchSample), fraction, seed, concurrencyFor(s, leaves), progress, batch, r, stop.signal);
-            if (learning) await answerAll(store, meter, env, s, learning.byBatch.get(batch) ?? [], fraction, seed, () => 1, progress, batch, 1, stop.signal);
+            for (let r = 1; r <= repeatsOf(s); r++) {
+              await answerAll(store, meter, env, s, repeatedTasks(own, r, batchSample), fraction, seed, concurrencyFor(s, leaves), progress, batch, r, stop.signal, { retries: answerRetries, retryDelayMs: answerRetryDelayMs });
+              triggerStreamScoring();
+            }
+            if (learning) {
+              await answerAll(store, meter, env, s, learning.byBatch.get(batch) ?? [], fraction, seed, () => 1, progress, batch, 1, stop.signal, { retries: answerRetries, retryDelayMs: answerRetryDelayMs });
+              triggerStreamScoring();
+            }
           }
           for (const s of members) await s.release?.(env);
-        }
+        };
+        await Promise.all([...groups].map(([group, members]) => runGroupBatch(group, members)));
       }
       // done with the pack: its builds are let go of (the viewer may open them)
       for (const [group, members] of groups) {
@@ -924,6 +965,8 @@ export async function runEval(opts: RunOptions): Promise<RunResult> {
       store.log('pack failed', { pack: pack.manifest.id, error: err instanceof Error ? err.message : String(err) });
     });
 
+    await scoreChain;
+    if (scoreError !== null) throw scoreError;
     if (stop.signal.aborted) throw remote.stopped ?? new RunCancelledError();
     if (!opts.skipScoring) {
       try {
@@ -1304,9 +1347,12 @@ export function answerKey(pack: string, system: string, taskId: string, fraction
 async function answerAll(
   store: RunStore, meter: Meter, env: SystemEnv, s: SystemUnderTest, tasks: Task[], fraction: number, seed: string | number,
   concurrency: number | (() => number), progress: (m: string) => void, batch?: string, repeat = 1, signal?: AbortSignal,
+  retryOpts: { retries?: number; retryDelayMs?: number } = {},
 ): Promise<void> {
   if (!s.answers || !s.answer) return;
   const docs = new Set(env.staged.docs.map((d) => d.path));
+  const maxRetries = Math.max(0, Math.trunc(retryOpts.retries ?? 2));
+  const baseDelayMs = Math.max(0, Math.trunc(retryOpts.retryDelayMs ?? 1_500));
   // an answer that ended in an error is asked again on resume (a timeout, a backend that was down)
   const todo = tasks.filter((t) => {
     const prev = store.answer(answerKey(env.pack.manifest.id, s.id, t.id, fraction, seed, batch, repeat));
@@ -1320,45 +1366,73 @@ async function answerAll(
     const key = answerKey(env.pack.manifest.id, s.id, task.id, fraction, seed, batch, repeat);
     // a repeat is asked under `<task>~r<n>`: its own meter tag and reply-cache key
     const t = repeat > 1 ? { ...task, id: `${task.id}~r${repeat}` } : task;
-    // every answer, not only agents': one-shot systems spend the same plan
-    await env.quota.wait();
-    const mark = meter.mark();
     const t0 = Date.now();
-    let rec: AnswerRecord;
-    const placed = () => ({ ...(repeat > 1 ? { repeat } : {}), ...where(meter.placement((e) => e.system === s.id && e.task === t.id, mark)) });
+    const startMark = meter.mark();
     const remote = currentRemote<PackScope>()?.remote;
-    const stuckMark = remote?.stuck.length ?? 0;
-    try {
-      const a = await withPieceTag({ system: s.id, task: t.id }, () => s.answer!(t, taskPrompt(task), env));
-      rec = {
-        key, pack: env.pack.manifest.id, system: s.id, taskId: task.id, ...(batch ? { batch } : {}), at: new Date().toISOString(),
-        text: a.text, finalAnswer: extractFinalAnswer(a.text),
-        citations: a.citations ?? citationsIn(a.text, docs), ...(a.pageCitations ? { pageCitations: a.pageCitations } : {}), retrieved: a.retrieved ?? [], toolCalls: a.toolCalls ?? 0,
-        ...(a.commands ? { commands: boundedTrace(a.commands) } : {}),
-        // what each command returned, beside it (docs/design/33 D7); absent when the session's events carried none
-        ...(a.commands && a.outputs?.some((o) => o) ? { outputs: boundedOutputs(a.outputs.slice(0, a.commands.length)) } : {}),
-        ...(a.capped ? { capped: true } : {}), ...(a.capped && a.closing ? { closing: a.closing } : {}), ...(a.leaked?.length ? { leaked: a.leaked } : {}), ...(a.error ? { error: a.error } : {}),
-        ...(a.error && /^cancelled:/.test(a.error) ? { cancelled: true } : {}),
-        usage: meter.usage((e) => e.system === s.id && e.task === t.id, mark), ms: Date.now() - t0,
-        ...placed(),
-      };
-    } catch (err) {
-      rec = {
-        key, pack: env.pack.manifest.id, system: s.id, taskId: task.id, ...(batch ? { batch } : {}), at: new Date().toISOString(),
-        text: '', finalAnswer: '', citations: [], retrieved: [], toolCalls: 0, error: err instanceof Error ? err.message : String(err),
-        usage: meter.usage((e) => e.system === s.id && e.task === t.id, mark), ms: Date.now() - t0,
-        ...placed(),
-      };
-    }
-    // a cancelled run writes no record of what it stopped: a resumed run asks it whole
-    if (signal?.aborted) return;
-    // nor does an answer one of whose pieces is stuck (docs/design/32 §3): it is left for a resume, never answered another way
-    if (remote?.stuckFor(stuckMark, s.id, t.id).length) {
-      progress(`[${env.pack.manifest.id}/${s.id}] ${task.id}: left unanswered, a piece of it is stuck`);
-      return;
+    const matchesTask = (e: { system: string; task?: string }) =>
+      e.system === s.id && (e.task === t.id || Boolean(e.task && e.task.startsWith(`${t.id}~try`)));
+    let rec!: AnswerRecord;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (signal?.aborted) return;
+      // every answer, not only agents': one-shot systems spend the same plan
+      await env.quota.wait();
+      const attemptTask = attempt > 0 ? { ...t, id: `${t.id}~try${attempt}` } : t;
+      const attemptMark = meter.mark();
+      const stuckMark = remote?.stuck.length ?? 0;
+      const placed = () => ({ ...(repeat > 1 ? { repeat } : {}), ...where(meter.placement((e) => e.system === s.id && e.task === attemptTask.id, attemptMark)) });
+      try {
+        const a = await withPieceTag({ system: s.id, task: attemptTask.id }, () => s.answer!(attemptTask, taskPrompt(task), env));
+        rec = {
+          key, pack: env.pack.manifest.id, system: s.id, taskId: task.id, ...(batch ? { batch } : {}), at: new Date().toISOString(),
+          text: a.text, finalAnswer: extractFinalAnswer(a.text),
+          citations: a.citations ?? citationsIn(a.text, docs), ...(a.pageCitations ? { pageCitations: a.pageCitations } : {}), retrieved: a.retrieved ?? [], toolCalls: a.toolCalls ?? 0,
+          ...(a.commands ? { commands: boundedTrace(a.commands) } : {}),
+          // what each command returned, beside it (docs/design/33 D7); absent when the session's events carried none
+          ...(a.commands && a.outputs?.some((o) => o) ? { outputs: boundedOutputs(a.outputs.slice(0, a.commands.length)) } : {}),
+          ...(a.capped ? { capped: true } : {}), ...(a.capped && a.closing ? { closing: a.closing } : {}), ...(a.leaked?.length ? { leaked: a.leaked } : {}), ...(a.error ? { error: a.error } : {}),
+          ...(a.error && /^cancelled:/.test(a.error) ? { cancelled: true } : {}),
+          usage: meter.usage(matchesTask, startMark), ms: Date.now() - t0,
+          ...placed(),
+        };
+      } catch (err) {
+        rec = {
+          key, pack: env.pack.manifest.id, system: s.id, taskId: task.id, ...(batch ? { batch } : {}), at: new Date().toISOString(),
+          text: '', finalAnswer: '', citations: [], retrieved: [], toolCalls: 0, error: err instanceof Error ? err.message : String(err),
+          usage: meter.usage(matchesTask, startMark), ms: Date.now() - t0,
+          ...placed(),
+        };
+      }
+      // a cancelled run writes no record of what it stopped: a resumed run asks it whole
+      if (signal?.aborted) return;
+      // nor does an answer one of whose pieces is stuck (docs/design/32 §3): it is left for a resume, never answered another way
+      if (remote?.stuckFor(stuckMark, s.id, attemptTask.id).length) {
+        progress(`[${env.pack.manifest.id}/${s.id}] ${task.id}: left unanswered, a piece of it is stuck`);
+        return;
+      }
+      if (!rec.error || rec.cancelled || attempt >= maxRetries) break;
+      progress(`[${env.pack.manifest.id}/${s.id}] ${task.id} failed (${rec.error.slice(0, 120)}); retrying (${attempt + 1}/${maxRetries})`);
+      store.log('answer retry', { pack: env.pack.manifest.id, system: s.id, taskId: task.id, attempt: attempt + 1, retries: maxRetries, error: rec.error.slice(0, 300) });
+      if (baseDelayMs > 0) {
+        await abortableSleep(Math.min(15_000, baseDelayMs * 2 ** attempt), signal);
+      }
     }
     store.putAnswer(rec);
     if (++done % 10 === 0) progress(`[${env.pack.manifest.id}/${s.id}] ${done}/${todo.length}`);
+  });
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 

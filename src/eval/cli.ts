@@ -482,6 +482,7 @@ export function registerEvalCommands(program: Command): void {
     .option('--pack-concurrency <n>', 'packs worked on at once', '1')
     .option('--answer-concurrency <n>', 'at most this many tasks one system answers at once in each pack (update batches too); otherwise as many as the slots online take (3 for an old command line)')
     .option('--judge-concurrency <n>', 'at most this many judge calls at once; otherwise as many as the slots online that take them (2 for an old command line)')
+    .option('--answer-retries <n>', 'automatic retries for a failed task answer before recording an error (default 2; 0 disables)', '2')
     .option('--embedding-cap <tokens>', 'stop embedding after this many tokens in the run')
     .option('--embedding-daily-cap <tokens>', 'embed at most this many tokens per UTC day; past it, packs wait for the next day')
     .option('--no-quota', 'do not pause for Codex plan windows')
@@ -576,6 +577,7 @@ export function registerEvalCommands(program: Command): void {
         packConcurrency: Number(opts.packConcurrency),
         answerConcurrency: opts.answerConcurrency !== undefined ? Number(opts.answerConcurrency) : undefined,
         judgeConcurrency: judgeConcurrencyOption(opts),
+        answerRetries: opts.answerRetries !== undefined ? Number(opts.answerRetries) : undefined,
         embeddingTokenCap: opts.embeddingCap ? Number(opts.embeddingCap) : undefined,
         embeddingDailyCap: opts.embeddingDailyCap ? Number(opts.embeddingDailyCap) : undefined,
         quota: opts.quota,
