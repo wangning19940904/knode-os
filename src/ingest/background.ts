@@ -30,6 +30,8 @@ export interface DocumentPassOptions {
   concurrency?: number;
   /** Write per-pass entity, corpus, and navigation pages (default true); false defers them to a final `generateWiki` pass. */
   pages?: boolean;
+  /** Run the per-pass duplicate-entity audit (default true); false defers it to a final `refineWiki` pass. */
+  resolve?: boolean;
 }
 
 // One pass at a time per data dir: serve's timer, `knode-os extract` and an
@@ -94,7 +96,7 @@ async function runDocumentPassUnlocked(ctx: AppContext, opts: DocumentPassOption
   const extracted = await runTier1Pass(ctx.store, config, ctx.llm, { onProgress: progress, batchSize, concurrency });
 
   let resolve: DedupeStats | null = null;
-  if (extracted.touched.length > 0) {
+  if (opts.resolve !== false && extracted.touched.length > 0) {
     try {
       resolve = await auditDuplicateEntities(
         { store: ctx.store, embedder: ctx.embedder, config, llm: ctx.llm },

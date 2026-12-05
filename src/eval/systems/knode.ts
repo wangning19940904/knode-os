@@ -727,23 +727,23 @@ async function buildWorkspace(s: KnodeState, env: SystemEnv, group = 'knode'): P
         : await sync(ctx, { datasources: false, onProgress: (m) => env.log(`knode sync: ${m}`) });
       finish('synced');
       const tSync = Date.now() - t0;
-      const passes = await drain(deferChunkEmbeddings(ctx), env, { pages: false });
+      const passes = await drain(deferChunkEmbeddings(ctx), env, { pages: false, resolve: false });
       finish('extracted');
       const tPasses = Date.now() - t0 - tSync;
       let pages = progress.wikiPages ?? 0;
       if (!progress.done.includes('wiki')) {
-        pages = (await generateWiki(ctx.store, ctx.llm, { config: ctx.config, embedder: ctx.embedder, onProgress: (m) => env.log(`knode wiki: ${m}`) })).length;
+        pages = (await generateWiki(ctx.store, ctx.llm, { config: ctx.config, embedder: ctx.embedder, embeddings: DEFERRED_EMBEDDINGS, onProgress: (m) => env.log(`knode wiki: ${m}`) })).length;
         progress.wikiPages = pages;
         finish('wiki');
       }
       let refined = progress.refined;
       if (!progress.done.includes('refined')) {
-        refined = await refineWiki(ctx.store, ctx.config, ctx.llm, { embedder: ctx.embedder });
+        refined = await refineWiki(ctx.store, ctx.config, ctx.llm, { embedder: ctx.embedder, embeddings: DEFERRED_EMBEDDINGS });
         progress.refined = refined;
         finish('refined');
       }
       // the generated pages are searchable too, as in a live workspace
-      await sync(ctx, { datasources: false, llmGraph: false });
+      await sync(deferChunkEmbeddings(ctx), { datasources: false, llmGraph: false });
       const embedded = await embedMissingChunks(ctx, (m) => env.log(m));
       readPageSources(s);
       const { queued: _queued, ...counts } = await countsOf();

@@ -1,4 +1,5 @@
 import { KnodeConfig, defaultConfig } from '../config.js';
+import type { DeferredEmbeddings } from '../context.js';
 import { DataSourceRegistry } from '../datasource/registry.js';
 import { appendLog } from '../fs/datadir.js';
 import { createEmbeddingProvider, EmbeddingProvider } from '../ingest/embeddings.js';
@@ -35,6 +36,7 @@ export async function generateWiki(
     onProgress?: (msg: string) => void;
     embedder?: EmbeddingProvider;
     datasources?: DataSourceRegistry;
+    embeddings?: DeferredEmbeddings;
   } = {},
 ): Promise<string[]> {
   const progress = opts.onProgress ?? (() => {});
@@ -46,6 +48,7 @@ export async function generateWiki(
     llm,
     embedder: opts.embedder ?? createEmbeddingProvider(config.embedding),
     datasources: opts.datasources,
+    embeddings: opts.embeddings,
   };
   const created: string[] = [];
   // on the Summarize stage's own route, which says whether it can run

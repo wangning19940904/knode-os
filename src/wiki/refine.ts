@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { KnodeConfig } from '../config.js';
+import type { DeferredEmbeddings } from '../context.js';
 import { appendLog } from '../fs/datadir.js';
 import { linkBackReferences } from '../graph/backrefs.js';
 import { auditDuplicateClaims } from '../graph/claim-dedupe.js';
@@ -97,7 +98,7 @@ export async function refineWiki(
   store: Store,
   config: KnodeConfig,
   llm: LlmClient,
-  opts: { onProgress?: (msg: string) => void; embedder?: EmbeddingProvider } = {},
+  opts: { onProgress?: (msg: string) => void; embedder?: EmbeddingProvider; embeddings?: DeferredEmbeddings } = {},
 ): Promise<Tier2Stats> {
   const progress = opts.onProgress ?? (() => {});
   const stats: Tier2Stats = { retiredPages: 0, claimIssues: 0, mergeCandidates: 0, recommendations: 0, claimReviews: 0, claimsMerged: 0 };
@@ -107,6 +108,7 @@ export async function refineWiki(
     config,
     llm,
     embedder: opts.embedder ?? createEmbeddingProvider(config.embedding),
+    embeddings: opts.embeddings,
   };
 
   // entities first (claims are compared per canonical subject), then claims,

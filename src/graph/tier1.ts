@@ -605,17 +605,24 @@ async function runTier1PassUnlocked(
   const owner = `pass:${crypto.randomUUID()}`;
   const held: string[] = [];
   try {
-    const queue = await queuedDocuments(store, { exclude: heldDocuments(store.dataDir) });
+    // a plugin that shapes extraction requests sees one document a request, as it always has
+    const batching = !pluginRegistry().hasHandlers('extract.request');
+    const perBatch = EXTRACT_BATCH_DOCS;
+    const budget = extractionSegmentChars(config);
+    const maxOpened = batching ? maxCalls * perBatch : maxCalls;
+    const queue = await queuedDocuments(store, { exclude: heldDocuments(store.dataDir), limit: maxOpened + 64 });
 
     const plans: DocPlan[] = [];
-    const ready: Task[] = [];
+    const jobs: Task[][] = [];
+    let open: Task[] = [];
+    let openChars = 0;
     /** Followers held back until their document's first segment is in, with the calls reserved for them. */
     const waiting = new Map<DocPlan, number[]>();
     let planned = 0;
     let opened = 0;
 
     for (const row of queue) {
-      if (planned >= maxCalls || opened >= maxCalls) break;
+      if (planned >= maxCalls || opened >= maxOpened) break;
       if (!claimDocument(store.dataDir, row.document_id, owner)) continue;
       held.push(row.document_id);
       opened++;
@@ -633,18 +640,36 @@ async function runTier1PassUnlocked(
       if (plan.segments.length > 1 && !settled(plan.results[0])) {
         // the first segment names the document's subject for the rest; the
         // followers' calls are reserved so the document finishes before the next one starts
-        ready.push({ plan, index: 0 });
+        jobs.push([{ plan, index: 0 }]);
         planned++;
         const followers = pending.filter((i) => i !== 0).slice(0, Math.max(0, maxCalls - planned));
         planned += followers.length;
         waiting.set(plan, followers);
+      } else if (plan.segments.length === 1) {
+        const idx = pending[0];
+        const len = plan.segments[idx].text.length;
+        // a document that failed before is retried on its own: one that breaks a batch must not take the others' attempts with it
+        const failedBefore = (plan.results[idx]?.attempts ?? 0) > 0;
+        if (!batching || failedBefore || len > EXTRACT_BATCH_DOC_CHARS) {
+          jobs.push([{ plan, index: idx }]);
+          planned++;
+        } else if (open.length > 0 && open.length < perBatch && openChars + len <= budget) {
+          open.push({ plan, index: idx });
+          openChars += len;
+        } else {
+          if (open.length > 0) jobs.push(open);
+          open = [{ plan, index: idx }];
+          openChars = len;
+          planned++;
+        }
       } else {
         for (const i of pending.slice(0, maxCalls - planned)) {
-          ready.push({ plan, index: i });
+          jobs.push([{ plan, index: i }]);
           planned++;
         }
       }
     }
+    if (open.length > 0) jobs.push(open);
 
     const runTask = async ({ plan, index }: Task): Promise<void> => {
       const seg = plan.segments[index];
@@ -708,31 +733,6 @@ async function runTier1PassUnlocked(
         for (const task of tasks) await runTask(task);
       }
     };
-
-    // a plugin that shapes extraction requests sees one document a request, as it always has
-    const batching = !pluginRegistry().hasHandlers('extract.request');
-    const perBatch = EXTRACT_BATCH_DOCS;
-    const budget = extractionSegmentChars(config);
-    const jobs: Task[][] = [];
-    let open: Task[] = [];
-    let openChars = 0;
-    for (const task of ready) {
-      const len = task.plan.segments[task.index].text.length;
-      // a document that failed before is retried on its own: one that breaks a batch must not take the others' attempts with it
-      const failedBefore = (task.plan.results[task.index]?.attempts ?? 0) > 0;
-      if (!batching || failedBefore || task.plan.segments.length > 1 || len > EXTRACT_BATCH_DOC_CHARS) {
-        jobs.push([task]);
-        continue;
-      }
-      if (open.length > 0 && (open.length >= perBatch || openChars + len > budget)) {
-        jobs.push(open);
-        open = [];
-        openChars = 0;
-      }
-      open.push(task);
-      openChars += len;
-    }
-    if (open.length > 0) jobs.push(open);
 
     // LLM calls run concurrently; scope transactions run afterwards, one at a time
     await new Promise<void>((resolve) => {
