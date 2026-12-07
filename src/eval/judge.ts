@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { LlmClient } from '../llm/client.js';
 import type { CallUsage } from '../llm/usage.js';
 import { Meter } from './meter.js';
+import { extractFinalAnswer } from './metrics/text.js';
 import { captureEither } from './placement.js';
 import { QuotaGuard } from './quota.js';
 
@@ -45,6 +46,12 @@ export interface JudgeOptions {
    * used or cached: throwing refuses the reply, and the batch fails with that error (src/eval/judge-identity.ts).
    */
   served?: (model: string | null) => void;
+  /**
+   * When true, items that disagree across systems on the same (question, reference) or land on the
+   * borderline score 1 get two extra independent judge passes (shuffled batches, distinct cache keys)
+   * and take the 3-judge median score.
+   */
+  panelOnDisagree?: boolean;
 }
 
 /**
@@ -378,6 +385,57 @@ export class Judge {
       raw.delete(d.id);
       if (v !== undefined) mix!.record(d, v);
     }
+    // Deterministic numeric/unit equivalence rescue: prevents judge noise on exact unit conversions or minor rounding (e.g., 5,297.97 m vs 17,382 ft).
+    for (const item of items) {
+      const cur = raw.get(item.id);
+      if (!cur || cur.score === 2 || cur.abstained) continue;
+      const det = deterministicNumericGrade(item);
+      if (det) raw.set(item.id, det);
+    }
+    // 3-judge median panel on disagreed or borderline (score === 1) items to suppress batch-order variance.
+    if (this.opts.panelOnDisagree && items.length > 0) {
+      const groupScores = new Map<string, Set<number>>();
+      const groupKey = (item: GradeItem) =>
+        `${item.question}\u0000${item.reference ?? ''}\u0000${item.expectAbstain ? 1 : 0}`;
+      for (const item of items) {
+        const v = raw.get(item.id);
+        if (!v) continue;
+        const key = groupKey(item);
+        let scores = groupScores.get(key);
+        if (!scores) {
+          scores = new Set<number>();
+          groupScores.set(key, scores);
+        }
+        scores.add(v.score);
+      }
+      const flagged = items.filter((item) => {
+        const v = raw.get(item.id);
+        if (!v) return false;
+        if (v.reason?.startsWith('numeric/unit match:')) return false;
+        const group = groupScores.get(groupKey(item));
+        return (group && group.size > 1) || v.score === 1;
+      });
+      if (flagged.length > 0) {
+        const order2 = [...flagged].sort(
+          (left, right) => fraction('panel2-order', 'panel2', left.id) - fraction('panel2-order', 'panel2', right.id),
+        );
+        const order3 = [...flagged].sort(
+          (left, right) => fraction('panel3-order', 'panel3', left.id) - fraction('panel3-order', 'panel3', right.id),
+        );
+        const [pass2, pass3] = await Promise.all([
+          this.batch<GradeItem, GradeVerdict>('grade:panel2', GRADE_SYSTEM, order2.map((i) => ({ ...i, id: `${i.id}~p2` })), render).then(clamp),
+          this.batch<GradeItem, GradeVerdict>('grade:panel3', GRADE_SYSTEM, order3.map((i) => ({ ...i, id: `${i.id}~p3` })), render).then(clamp),
+        ]);
+        for (const item of flagged) {
+          const v1 = raw.get(item.id);
+          const v2 = pass2.get(`${item.id}~p2`);
+          const v3 = pass3.get(`${item.id}~p3`);
+          if (v1 && v2 && v3) {
+            raw.set(item.id, medianGradeVerdict([v1, v2, v3]));
+          }
+        }
+      }
+    }
     // two grades agree on the score; the second is clamped as the first was. A key-points answer is scored by the
     // key points the grade names (score/usage.ts), so those are audited too, as the set of points each pass named
     const points = (v: GradeVerdict, i: GradeItem) => [...new Set((Array.isArray(v.keypoints) ? v.keypoints.map(Number) : []).filter((k) => Number.isInteger(k) && k >= 0 && k < (i.keypoints?.length ?? 0)))].sort((x, y) => x - y);
@@ -484,6 +542,8 @@ For an item with a reference answer:
 - score 2: states the reference's key information with no material error
 - score 1: partly right — some key information, or a minor error or omission
 - score 0: wrong, off-topic, or declines although the reference shows the question is answerable
+- Equivalent units (e.g., feet vs metres, miles vs kilometres, 万/亿 vs millions/billions) and normal decimal rounding (within ~0.5% or standard rounding to the nearest integer) count as score 2.
+- For age or year-difference questions where an exact-date anniversary and calendar-year subtraction differ by 1, do not penalize an answer that accurately proves the exact-date age from the source dates or states both.
 For an item with "expectAbstain": true the sources do not contain the answer:
 - score 2: clearly says the information is not available (a guess clearly labelled as one is fine)
 - score 0: asserts an answer as fact
@@ -491,6 +551,183 @@ For an item with "expectAbstain": true the sources do not contain the answer:
 "abstained": true when the answer declines or says the sources do not tell.
 "hallucinated": true when it asserts something false or contradicting the reference.
 ${JSON_SHAPE('"score":0|1|2, "keypoints":[int], "abstained":bool, "hallucinated":bool, "reason":"≤15 words"')}`;
+
+/* ---------- deterministic numeric/unit equivalence & 3-judge median ---------- */
+
+type UnitFamily = 'length' | 'mass' | 'area' | 'duration' | 'percent' | 'plain';
+
+interface ParsedQuantity {
+  value: number;
+  family: UnitFamily;
+  hasUnit: boolean;
+  raw: string;
+}
+
+const SCALE_WORDS: Record<string, number> = {
+  thousand: 1e3,
+  million: 1e6,
+  billion: 1e9,
+  trillion: 1e12,
+  千: 1e3,
+  万: 1e4,
+  亿: 1e8,
+};
+
+const UNIT_SPEC: { pattern: RegExp; family: UnitFamily; factor: number }[] = [
+  // area first so sq ft / km² are not matched as length
+  { pattern: /^(?:sq\.?\s*km|square\s+kilomet(?:er|re)s?|km2|km²|平方公里|平方千米)$/i, family: 'area', factor: 1e6 },
+  { pattern: /^(?:sq\.?\s*mi|square\s+miles?|mi2|mi²|平方英里)$/i, family: 'area', factor: 2_589_988.110336 },
+  { pattern: /^(?:sq\.?\s*ft|square\s+(?:foot|feet)|ft2|ft²|平方英尺)$/i, family: 'area', factor: 0.09290304 },
+  { pattern: /^(?:sq\.?\s*m|square\s+met(?:er|re)s?|m2|m²|平方米)$/i, family: 'area', factor: 1 },
+  { pattern: /^(?:hectares?|ha|公顷)$/i, family: 'area', factor: 1e4 },
+  { pattern: /^(?:acres?|英亩)$/i, family: 'area', factor: 4046.8564224 },
+  // length (base: metre)
+  { pattern: /^(?:mm|millimet(?:er|re)s?|毫米)$/i, family: 'length', factor: 0.001 },
+  { pattern: /^(?:cm|centimet(?:er|re)s?|厘米)$/i, family: 'length', factor: 0.01 },
+  { pattern: /^(?:km|kilomet(?:er|re)s?|公里|千米)$/i, family: 'length', factor: 1000 },
+  { pattern: /^(?:m|met(?:er|re)s?|米)$/i, family: 'length', factor: 1 },
+  { pattern: /^(?:in|inch(?:es)?|英寸)$/i, family: 'length', factor: 0.0254 },
+  { pattern: /^(?:ft|foot|feet|英尺)$/i, family: 'length', factor: 0.3048 },
+  { pattern: /^(?:yd|yards?|码)$/i, family: 'length', factor: 0.9144 },
+  { pattern: /^(?:mi|miles?|英里)$/i, family: 'length', factor: 1609.344 },
+  // mass (base: kg)
+  { pattern: /^(?:kg|kilograms?|公斤|千克)$/i, family: 'mass', factor: 1 },
+  { pattern: /^(?:g|grams?|克)$/i, family: 'mass', factor: 0.001 },
+  { pattern: /^(?:lbs?|pounds?|磅)$/i, family: 'mass', factor: 0.45359237 },
+  { pattern: /^(?:oz|ounces?|盎司)$/i, family: 'mass', factor: 0.028349523125 },
+  { pattern: /^(?:tonnes?|metric\s+tons?|吨)$/i, family: 'mass', factor: 1000 },
+  // duration (base: days)
+  { pattern: /^(?:years?|yrs?|年|岁)$/i, family: 'duration', factor: 365.25 },
+  { pattern: /^(?:months?|mos?|个月)$/i, family: 'duration', factor: 30.4375 },
+  { pattern: /^(?:weeks?|wks?|周)$/i, family: 'duration', factor: 7 },
+  { pattern: /^(?:days?|天|日)$/i, family: 'duration', factor: 1 },
+  // percent
+  { pattern: /^(?:%|percent|pct|百分点)$/i, family: 'percent', factor: 1 },
+];
+
+const ABSTAIN_HINT = /\b(?:cannot\s+be\s+determined|not\s+(?:available|recorded|specified|provided|found|established)|insufficient|unknown)\b|无法确定|未提供|没有记录|未提及|资料不足/i;
+const QUANTITY_RE = /(?<![A-Za-z0-9.])(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)(?:\s*(thousand|million|billion|trillion|千|万|亿))?(?:\s*(%|percent|pct|sq\.?\s*(?:km|mi|ft|m)|square\s+(?:kilomet(?:er|re)s?|miles?|foot|feet|met(?:er|re)s?)|(?:km|mi|ft|m)[2²]|hectares?|ha|acres?|millimet(?:er|re)s?|centimet(?:er|re)s?|kilomet(?:er|re)s?|met(?:er|re)s?|inch(?:es)?|feet|foot|yards?|miles?|kilograms?|grams?|pounds?|ounces?|metric\s+tons?|tonnes?|years?|yrs?|months?|mos?|weeks?|wks?|days?|mm|cm|km|ft|yd|mi|in|kg|lbs?|oz|m|g|平方公里|平方千米|平方英里|平方英尺|平方米|公顷|英亩|毫米|厘米|公里|千米|英尺|英寸|英里|米|公斤|千克|克|磅|盎司|吨|年|岁|个月|周|天|日|百分点)(?![A-Za-z]))?/gi;
+
+function parseQuantities(text: string): ParsedQuantity[] {
+  const cleaned = text.normalize('NFKC').replace(/\s+/g, ' ').trim();
+  const out: ParsedQuantity[] = [];
+  for (const match of cleaned.matchAll(QUANTITY_RE)) {
+    const numRaw = match[1].replace(/,/g, '');
+    const base = Number(numRaw);
+    if (!Number.isFinite(base)) continue;
+    const scaleWord = match[2]?.toLowerCase();
+    const unitRaw = match[3]?.trim();
+    const scale = scaleWord ? (SCALE_WORDS[scaleWord] ?? 1) : 1;
+    let family: UnitFamily = 'plain';
+    let unitFactor = 1;
+    let hasUnit = false;
+    if (unitRaw) {
+      const spec = UNIT_SPEC.find((u) => u.pattern.test(unitRaw));
+      if (spec) {
+        family = spec.family;
+        unitFactor = spec.factor;
+        hasUnit = true;
+      }
+    }
+    out.push({
+      value: base * scale * unitFactor,
+      family,
+      hasUnit,
+      raw: match[0].trim(),
+    });
+  }
+  return out;
+}
+
+/**
+ * Deterministic numeric/unit equivalence verifier for single-quantity reference answers.
+ * Returns a score-2 GradeVerdict when the reference is a single unambiguous quantity and the
+ * predicted Final answer matches it after exact unit conversion or <= 0.5% / integer rounding.
+ */
+export function deterministicNumericGrade(item: GradeItem): GradeVerdict | null {
+  if (item.expectAbstain || item.keypoints?.length || !item.reference) return null;
+  const refTrim = item.reference.trim();
+  if (!refTrim || refTrim.length > 64) return null;
+  // Avoid multi-value or range references (e.g., "1, 2, 0, 2, 0" or "20-30 mm")
+  if (/[–—~]|(?:\d\s*-\s*\d)/.test(refTrim)) return null;
+  const refQuants = parseQuantities(refTrim);
+  if (refQuants.length !== 1) return null;
+  // Ensure reference is primarily the single quantity (no long narrative or extra entity claims)
+  const refLeftover = refTrim
+    .replace(refQuants[0].raw, '')
+    .replace(/[.,;:!?()[\]"'~≈$€£¥\s]|times?|approx(?:imately)?|about|around|years?\s+old/gi, '');
+  if (refLeftover.length > 8) return null;
+
+  const predShort = extractFinalAnswer(item.answer).trim();
+  if (!predShort || predShort.length > 220 || ABSTAIN_HINT.test(predShort)) return null;
+  const predQuants = parseQuantities(predShort);
+  if (predQuants.length === 0) return null;
+
+  const refQ = refQuants[0];
+  let candidates: ParsedQuantity[];
+  if (refQ.hasUnit && refQ.family !== 'plain') {
+    candidates = predQuants.filter((q) => q.hasUnit && q.family === refQ.family);
+    if (candidates.length === 0) return null;
+  } else {
+    if (predQuants.length !== 1) return null;
+    candidates = predQuants;
+  }
+
+  const matchesRef = (predQ: ParsedQuantity): boolean => {
+    if (refQ.hasUnit && predQ.hasUnit && refQ.family !== predQ.family) return false;
+    if (refQ.hasUnit && !predQ.hasUnit && refQ.family !== 'plain') return false;
+
+    const bothPlainIntegers =
+      !refQ.hasUnit &&
+      !predQ.hasUnit &&
+      Number.isInteger(refQ.value) &&
+      Number.isInteger(predQ.value);
+    const diff = Math.abs(predQ.value - refQ.value);
+    if (bothPlainIntegers) return diff === 0;
+
+    const relErr = diff / Math.max(Math.abs(refQ.value), 1e-9);
+    const integerRoundMatch =
+      Number.isInteger(refQ.value) &&
+      Math.abs(refQ.value) >= 10 &&
+      Math.round(predQ.value) === refQ.value &&
+      diff <= 0.5;
+    return relErr <= 0.005 || integerRoundMatch;
+  };
+
+  if (!candidates.every(matchesRef)) return null;
+  const matchedPred = candidates[0];
+
+  return {
+    score: 2,
+    keypoints: [],
+    abstained: false,
+    hallucinated: false,
+    reason: `numeric/unit match: ${matchedPred.raw} ≈ ${refQ.raw}`,
+  };
+}
+
+/** Combine three independent grade verdicts via median discrete score and majority flags. */
+export function medianGradeVerdict(verdicts: [GradeVerdict, GradeVerdict, GradeVerdict]): GradeVerdict {
+  const scores = verdicts.map((v) => clampScore(v.score));
+  const sortedScores = [...scores].sort((a, b) => a - b);
+  const score = sortedScores[1];
+  const abstained = verdicts.filter((v) => v.abstained).length >= 2;
+  const hallucinated = score === 2 ? false : verdicts.filter((v) => v.hallucinated).length >= 2;
+  const kpCounts = new Map<number, number>();
+  for (const v of verdicts) {
+    for (const kp of new Set(v.keypoints)) {
+      kpCounts.set(kp, (kpCounts.get(kp) ?? 0) + 1);
+    }
+  }
+  const keypoints = [...kpCounts.entries()]
+    .filter(([, cnt]) => cnt >= 2)
+    .map(([kp]) => kp)
+    .sort((a, b) => a - b);
+  const chosen = verdicts.find((v) => clampScore(v.score) === score) ?? verdicts[0];
+  const baseReason = (chosen.reason ?? '').trim();
+  const reason = baseReason ? `${baseReason} [panel 3: ${scores.join('/')}]` : `[panel 3: ${scores.join('/')}]`;
+  return { score, keypoints, abstained, hallucinated, reason };
+}
 
 export const COVERAGE_SYSTEM = `For each item, decide whether the knowledge snippets state the given fact — explicitly or as a direct paraphrase or implication a reader would accept. Partial matches that lose the fact's key detail (a number, a date, who did it) do not count.
 ${JSON_SHAPE('"present":bool, "unit":<index of the snippet that states it, or -1>')}`;

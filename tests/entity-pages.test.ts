@@ -162,4 +162,19 @@ describe('entity pages', () => {
     await regeneratePage(ctx, 'wiki/entities/atlas-depot.md', 'entity_stub');
     expect(page('atlas-depot')).toMatch(/- related to → Quay Nine: next door — raw\/docs\/notes\/atlas\.md/);
   });
+
+  it('surfaces a Name & identity history section before Current state for rename claims', async () => {
+    await ctx.store.query(
+      `INSERT INTO claims (id, subject_id, type, attribute, statement, status, kind, valid_from, date_source)
+       VALUES ('cl-rename-atlas', 'atlas-depot', 'fact', 'name', 'Atlas Depot was formerly known as Pier 4 Warehouse until 2019', 'fact', 'fact', '2019-01-01T00:00:00Z', 'stated')`,
+    );
+    await regeneratePage(ctx, 'wiki/entities/atlas-depot.md', 'entity_stub');
+    const content = page('atlas-depot');
+    expect(content).toContain('## Name & identity history');
+    expect(content).toContain('formerly known as Pier 4 Warehouse');
+    const renameIdx = content.indexOf('## Name & identity history');
+    const stateIdx = content.indexOf('## Facts (current)');
+    expect(renameIdx).toBeGreaterThan(-1);
+    if (stateIdx > -1) expect(renameIdx).toBeLessThan(stateIdx);
+  });
 });

@@ -200,6 +200,8 @@ const PIPE_LINE = /^\s*\|.*\|/;
 const SEPARATOR_CELL = /^:?-{2,}:?$/;
 const NOTE_HEADER = /^(?:附注|注释|注|附注编号|附注号|notes?|ref\.?)$/i;
 const SERIAL_HEADER = /^(?:序号|编号|no\.?|#)$/i;
+const RANK_HEADER = /^(?:rank(?:ing)?|pos(?:ition)?|place|排名|名次|位次)$/i;
+const RANK_CELL = /^(?:#?\s*\d{1,4}(?:st|nd|rd|th)?|t-?\d{1,4}|第?\s*\d{1,4}\s*名?|=?\s*\d{1,4}|[-—–]?)$/i;
 /** Lines that may stand between two parts of a table split by a page break. */
 const PAGE_JUNK = /^\s*(?:第\s*\d+\s*页.*|-?\s*\d{1,4}\s*-?|\d+\s*\/\s*\d+|page\s+\d+(?:\s+of\s+\d+)?|<!--.*-->|---+|\*\*\*+)\s*$/i;
 
@@ -333,10 +335,18 @@ function pipeTables(lines: string[]): Built[] {
     const date: { key: string; span: string | null } | null = continues ? prev!.date : above.date;
     const columns: string[] = continues && !headerRows.length ? prev!.columns : joinHeader(headerRows, width);
 
-    const labelCol = SERIAL_HEADER.test(columns[0] ?? '') && body.every((r) => /^\d*$/.test(r.cells[0] ?? '')) ? 1 : 0;
+    const isSerialCol = SERIAL_HEADER.test(columns[0] ?? '') && body.every((r) => /^\d*$/.test(r.cells[0] ?? ''));
+    const col1TextRows = body.filter((r) => parseCell(r.cells[1] ?? '').kind === 'text').length;
+    const isRankCol =
+      !isSerialCol &&
+      width >= 3 &&
+      RANK_HEADER.test((columns[0] ?? '').trim()) &&
+      body.every((r) => RANK_CELL.test((r.cells[0] ?? '').trim())) &&
+      col1TextRows * 2 >= body.length;
+    const labelCol = isSerialCol || isRankCol ? 1 : 0;
     const skip = new Set<number>([labelCol]);
     columns.forEach((c, i) => { if (NOTE_HEADER.test(c.replace(/\s/g, ''))) skip.add(i); });
-    if (labelCol === 1) skip.add(0);
+    if (isSerialCol) skip.add(0);
     const valueCols = columns.map((_, i) => i).filter((i) => !skip.has(i));
 
     const no = built.length + 1;

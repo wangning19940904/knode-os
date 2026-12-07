@@ -79,10 +79,68 @@ const RRF_K = 60;
  */
 export async function namedEntities(store: Store, text: string, max = NAMED_MAX): Promise<string[]> {
   const { index } = await tier0Known(store);
+  const loweredText = text.toLowerCase();
+  const spans = findLinks(text, index).filter((span) => Boolean(span.candidate.id));
+  if (spans.length === 0) return [];
+
+  const directNames = new Set<string>();
+  const aliasOnlyKeys = new Set<string>();
+  for (const span of spans) {
+    const nameLower = span.candidate.name.toLowerCase();
+    if (nameLower.length >= 2 && loweredText.includes(nameLower)) {
+      directNames.add(nameLower);
+    } else {
+      aliasOnlyKeys.add(span.key);
+    }
+  }
+
+  const aliasOwners = new Map<string, { id: string; name: string }[]>();
+  if (aliasOnlyKeys.size > 0) {
+    const keyList = [...aliasOnlyKeys];
+    const ownerRows = await store
+      .query<{ alias_key: string; id: string; name: string }>(
+        `SELECT k.alias_key, e.id, e.name
+           FROM entity_alias_keys k
+           JOIN entities e ON e.id = k.entity_id
+          WHERE k.kind = 'exact'
+            AND k.alias_key = ANY($1::text[])
+            AND e.tx_to IS NULL
+            AND e.canonical_id IS NULL`,
+        [keyList],
+      )
+      .catch(() => [] as { alias_key: string; id: string; name: string }[]);
+    for (const row of ownerRows) {
+      const bucket = aliasOwners.get(row.alias_key);
+      if (bucket) bucket.push({ id: row.id, name: row.name });
+      else aliasOwners.set(row.alias_key, [{ id: row.id, name: row.name }]);
+    }
+  }
+
   const counts = new Map<string, number>();
-  for (const span of findLinks(text, index)) {
-    const id = span.candidate.id;
-    if (id) counts.set(id, (counts.get(id) ?? 0) + 1);
+  for (const span of spans) {
+    const id = span.candidate.id!;
+    const nameLower = span.candidate.name.toLowerCase();
+    if (nameLower.length >= 2 && loweredText.includes(nameLower)) {
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+      continue;
+    }
+    const owners = aliasOwners.get(span.key);
+    if (!owners || owners.length <= 1) {
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+      continue;
+    }
+    if (directNames.size > 0) {
+      const compatible = owners.filter((owner) => {
+        const ownerLower = owner.name.toLowerCase();
+        for (const direct of directNames) {
+          if (ownerLower.includes(direct) || direct.includes(ownerLower)) return true;
+        }
+        return false;
+      });
+      if (compatible.length === 1) {
+        counts.set(compatible[0].id, (counts.get(compatible[0].id) ?? 0) + 1);
+      }
+    }
   }
   const ids = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, max).map(([id]) => id);
   if (ids.length === 0) return [];

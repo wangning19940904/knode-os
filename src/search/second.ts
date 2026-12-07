@@ -44,6 +44,8 @@ const KEYWORD_DF_CAP = 1000;
 
 /** Passages a second round adds at most. */
 export const SECOND_CHUNKS = 4;
+/** Passages a second round adds for multi-hop/chain questions (room for hops 3–4). */
+const SECOND_CHUNKS_CHAIN = 6;
 /** Facts a second round adds at most. */
 export const SECOND_FACTS = 12;
 /** An entity reached is looked further from through any passage when this few documents mention it. */
@@ -54,6 +56,7 @@ export const BRIDGE_DOCS_WORDED = 80;
 export const DOCS_SAMPLE = 400;
 /** Entities reached, looked further from at most. */
 const BRIDGES = 4;
+const BRIDGES_CHAIN = 6;
 /** Passages read as candidates at most, the best first (nearest the question, else holding most missing words). */
 const CANDIDATES = 240;
 /** Mentions of the entities looked from read at most, besides the ranked ones below: a hub has thousands. */
@@ -238,7 +241,7 @@ export async function secondRound(
   const bridges = reached
     .filter((r) => r.docs > 0 && r.docs <= (missing.length ? BRIDGE_DOCS_WORDED : BRIDGE_DOCS) && !names.includes(r.name))
     .sort((a, b) => (weight.get(b.name) ?? 0) - (weight.get(a.name) ?? 0) || a.docs - b.docs || a.id.localeCompare(b.id))
-    .slice(0, BRIDGES);
+    .slice(0, opts.chain ? BRIDGES_CHAIN : BRIDGES);
   if (stepCheck) {
     // the chain's step: the reached entity weighed most; it is covered by a passage or a fact of its own — one that
     // names nothing the question names: the passage or claim that led to it ("方杰提出R-03") is the link, not the step
@@ -308,21 +311,23 @@ export async function secondRound(
   );
   const scored = cands.map((c) => {
     const words = missing.filter((t) => termCount(c.content.toLowerCase(), t) > 0).length;
-    return { c, words, key: withVector ? [c.hits, c.sim ?? 0, words] as const : [c.hits, words, 0] as const };
+    const rankHits = opts.chain && missing.length > 0 ? c.hits + Math.min(2, words) : c.hits;
+    return { c, words, key: withVector ? [rankHits, c.sim ?? 0, words] as const : [rankHits, words, 0] as const };
   })
     // a passage reached only through a common entity must hold a missing word
     .filter((x) => x.words > 0 || (x.c.ents ?? []).some((e) => !common.has(e)))
     .sort((a, b) => b.key[0] - a.key[0] || b.key[1] - a.key[1] || b.key[2] - a.key[2] || a.c.chunk_id.localeCompare(b.c.chunk_id));
-  // one passage a document, so the round reaches as many documents as it may; a document the first round shows
-  // already — a passage of it, a generated page citing it by path, a fact it is the source of — is not new
+  // one passage a document, so the round reaches as many documents as it may; for chain/multihop questions,
+  // do not skip a document merely because a thin extracted claim from it appeared in `facts`.
   const seenDoc = new Set(contexts.map((c) => c.documentId));
   const cited = new Set([
     ...contexts.flatMap((c) => [c.path, ...[...c.content.matchAll(/raw\/[^\s)\]>|"']+?\.md/g)].map((m) => m[0])]),
-    ...facts.map((f) => f.path).filter((p): p is string => Boolean(p)),
+    ...(opts.chain ? [] : facts.map((f) => f.path).filter((p): p is string => Boolean(p))),
   ]);
   const chunks: SearchResult[] = [];
+  const chunkLimit = opts.chain ? SECOND_CHUNKS_CHAIN : SECOND_CHUNKS;
   for (const { c } of scored) {
-    if (chunks.length >= SECOND_CHUNKS) break;
+    if (chunks.length >= chunkLimit) break;
     if (seenDoc.has(c.document_id) || cited.has(c.path)) continue;
     seenDoc.add(c.document_id);
     chunks.push({

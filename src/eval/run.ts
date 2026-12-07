@@ -619,11 +619,13 @@ export async function runEval(opts: RunOptions): Promise<RunResult> {
       });
     }
     // the judge is as wide as the slots online that take its calls, at most --judge-concurrency
+    const panelOnDisagree = process.env.KNODE_EVAL_JUDGE_PANEL !== '0';
     const judge = new Judge({
       client: judgeClient, meter, quota, cacheFile: path.join(store.cacheDir(), 'judge.jsonl'),
       width: judgeWidth(remote, judgeFamily(opts.judgeProvider ?? 'claude-cli'), judgeEligible, judgeCap(opts, placement)),
       listBatchSize: opts.judgeListBatch,
       served: (model) => servedGuard?.served(model),
+      panelOnDisagree,
     });
     const models = { model: opts.model ?? '', buildEffort: opts.buildEffort ?? 'low', answerEffort: opts.answerEffort ?? 'medium' };
     judge.audit(judgeAuditFor(opts.judgeAudit, seed, store));
@@ -728,7 +730,8 @@ export async function runEval(opts: RunOptions): Promise<RunResult> {
     const citing = new Set<string>();
     const answerRetries = Math.max(0, Math.trunc(opts.answerRetries ?? 2));
     const answerRetryDelayMs = Math.max(0, Math.trunc(opts.answerRetryDelayMs ?? 1_500));
-    const streamScoring = !opts.skipScoring && (opts.judgeDecoys ?? 0) === 0 && (opts.judgeAudit ?? AUDIT_DEFAULT_SHARE) === 0;
+    // cross-system disagreement panels need all systems' answers in the same grading batch
+    const streamScoring = !opts.skipScoring && (opts.judgeDecoys ?? 0) === 0 && (opts.judgeAudit ?? AUDIT_DEFAULT_SHARE) === 0 && !(panelOnDisagree && opts.systems.length > 1);
     let scoreChain: Promise<void> = Promise.resolve();
     let scoreError: unknown = null;
     let scorePending = false;

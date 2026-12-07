@@ -386,4 +386,26 @@ describe('the model path (stubbed, no model is called)', () => {
     expect(out).toEqual([{ key: 'cost of goods and services sold', canonical: 'cost_of_revenue', reason: 'model' }]);
     expect(parseLabelNormalizeReply('nonsense', ['a'])).toEqual([]);
   });
+
+  it('promotes entity column on ranking tables while preserving Rank as a table fact', () => {
+    const md = [
+      '## Largest Countries by Population',
+      '',
+      '| Rank | Country | Population | Area (km2) |',
+      '| --- | --- | --- | --- |',
+      '| 1 | India | 1,428,627,663 | 3,287,263 |',
+      '| 2 | China | 1,425,671,352 | 9,596,961 |',
+      '| 3 | Brazil | 211,140,729 | 8,515,767 |',
+    ].join('\n');
+    const parsed = parseTables(md, { pipeOnly: true });
+    expect(parsed.tables).toHaveLength(1);
+    expect(parsed.tables[0].columns).toEqual(['Rank', 'Population', 'Area (km2)']);
+
+    const brazilFacts = parsed.facts.filter((f) => f.label === 'Brazil');
+    expect(brazilFacts.map((f) => [f.period, f.valueNum])).toEqual([
+      ['Rank', 3],
+      ['Population', 211140729],
+      ['Area (km2)', 8515767],
+    ]);
+  });
 });

@@ -206,6 +206,10 @@ interface PageConflict { a: string; a_path: string | null; b: string; b_path: st
  * documents it held a quarter of what was known and could not say where any
  * of it came from.
  */
+const RENAME_HISTORY_RE =
+  /\b(?:renamed|formerly(?:\s+known\s+as)?|previously(?:\s+known\s+as)?|originally(?:\s+(?:called|named|known\s+as))?|rebranded|changed\s+(?:its|their)\s+name|known\s+as\s+.{1,40}\s+(?:until|before|from)|predecessor|succeeded\s+by)\b|更名为|改名为|原名|曾用名|前身为|此前名为|改为现名/i;
+const RENAME_ATTR_RE = /^(?:name|former_name|previous_name|alias|aliases|rename|identity|title|名称|原名|曾用名|更名)$/i;
+
 const entityStub: PageGenerator = {
   kind: 'entity_stub',
   version: 6,
@@ -229,7 +233,12 @@ const entityStub: PageGenerator = {
       };
     }
     // an entity that others were merged into (a rename, a duplicate) shows what was said of them too
-    const subjects = [id, ...(await ctx.store.query<{ id: string }>(`SELECT id FROM entities WHERE canonical_id = $1 AND tx_to IS NULL ORDER BY id`, [id])).map((m) => m.id)];
+    const mergedRows = await ctx.store.query<{ id: string; name: string }>(
+      `SELECT id, name FROM entities WHERE canonical_id = $1 AND tx_to IS NULL ORDER BY id`,
+      [id],
+    );
+    const subjects = [id, ...mergedRows.map((m) => m.id)];
+    const mergedNames = [...new Set(mergedRows.map((m) => m.name).filter((name) => name && name.toLowerCase() !== e.name.toLowerCase()))];
     const claims = await ctx.store.query<PageClaim>(
       `SELECT ${PAGE_CLAIM_COLUMNS}
        FROM claims cl ${PAGE_CLAIM_JOINS}
@@ -271,6 +280,9 @@ const entityStub: PageGenerator = {
        ORDER BY v.judged_at DESC, v.pair_id LIMIT 30`,
       [ids],
     );
+    const hasRenameHistory =
+      mergedNames.length > 0 ||
+      claims.some((c) => RENAME_HISTORY_RE.test(c.statement) || Boolean(c.attribute && RENAME_ATTR_RE.test(c.attribute.trim()) && (c.superseded_by || c.valid_to || c.valid_from)));
     return {
       deps: [
         { kind: 'entity', id, required: true, sha: e.fold_sha },
@@ -284,8 +296,9 @@ const entityStub: PageGenerator = {
         mentions.map((c) => [...pageClaimSha(c), c.subject, c.subject_page]),
         relations.map((r) => [r.fold_sha, r.other, r.other_page, r.path]),
         conflicts.map((c) => [c.a, c.b, c.reason]),
+        ...(hasRenameHistory ? ['rename-history@1', mergedNames] : []),
       ]),
-      data: { entity: e, claims, total, mentions, relations, conflicts },
+      data: { entity: e, claims, total, mentions, relations, conflicts, mergedNames },
     };
   },
   async render(_ctx, _pagePath, plan) {
@@ -295,6 +308,7 @@ const entityStub: PageGenerator = {
     const mentions = (plan.data.mentions as PageMention[] | undefined) ?? [];
     const relations = (plan.data.relations as PageRelation[] | undefined) ?? [];
     const conflicts = (plan.data.conflicts as PageConflict[] | undefined) ?? [];
+    const mergedNames = (plan.data.mergedNames as string[] | undefined) ?? [];
     const redirect = plan.data.redirect as { id: string; name: string } | undefined;
     const lines = redirect
       ? [`# ${e.name}`, '', `→ 已合并到 [[${redirect.name}]]（merged into; \`knode-os entities unmerge ${e.id}\` reverts it）`]
@@ -319,6 +333,23 @@ const entityStub: PageGenerator = {
       lines.push('', total > claims.length
         ? `_${total} claims; the newest ${claims.length} are listed here from ${docs} ${docs === 1 ? 'document' : 'documents'} — \`knode_claims\` with subject "${e.name}" returns the rest._`
         : `_${total} ${total === 1 ? 'claim' : 'claims'} from ${docs} ${docs === 1 ? 'document' : 'documents'}._`);
+    }
+    if (!redirect) {
+      const renameClaims = claims
+        .filter(
+          (c) =>
+            RENAME_HISTORY_RE.test(c.statement) ||
+            Boolean(c.attribute && RENAME_ATTR_RE.test(c.attribute.trim()) && (c.superseded_by || c.valid_to || c.valid_from)),
+        )
+        .sort((a, b) => (toIso(a.eff ?? null) ?? '').localeCompare(toIso(b.eff ?? null) ?? '') || a.id.localeCompare(b.id));
+      if (mergedNames.length > 0 || renameClaims.length > 0) {
+        lines.push('', '## Name & identity history', '');
+        if (mergedNames.length > 0) lines.push(`- Former / merged names: ${mergedNames.join(', ')}`);
+        for (const c of renameClaims.slice(0, 12)) {
+          const d = day(c);
+          lines.push(`- ${d ? `${d} · ` : ''}${c.statement}${when(c)}${c.superseded_by ? ' _(superseded)_' : ''}${from(c.path)}`);
+        }
+      }
     }
     // gbrain's split: the compiled truth (what holds now) above, the dated history below.
     // A measure is compiled per attribute: its current value, then the values it had

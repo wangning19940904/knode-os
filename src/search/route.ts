@@ -65,11 +65,22 @@ const AGGREGATE = [
  */
 const SUPERLATIVE_HOP = /(?:谁|哪)[^，,。？?；;]{0,20}最[大小高低多少好强差][^，,。？?；;的]{0,4}的[^，,。？?；;的]{1,12}的[^，,。？?；;的]{1,10}|最[大小高低多少好强差][^，,。？?；;的]{0,4}的[^，,。？?；;的]{1,12}的[^，,。？?；;的]{1,10}(?:是谁|是哪)/;
 
+const NESTED_MULTIHOP_EN = [
+  /\bwhere\b[^?]{1,100}\bwhere\b/i,
+  /\b(?:that|which|who|whose|where|in which)\b[^?]{1,100}\b(?:where|in which)\b/i,
+  /\bwhere\b[^?]{1,80}\bof the\b[^?]{1,80}(?:'s\b|\b(?:that|which|who|whose|where|in which)\b)/i,
+  /^\s*(?:when|where|who)\s+(?:did|was|were|is|are)\s+the\s+(?:[\w-]+\s+){0,3}?of\b[^?]{1,120}\b(?:largest|most|biggest|smallest|oldest|newest|highest|lowest)\b/i,
+  /^\s*when\s+(?:did|was|were)\b[^?]{1,140}\b(?:that|which|who|whose|where|in which)\b/i,
+];
+
 const MULTIHOP = [
   // "高瓴最新买入的那家公司是谁创立的？": a described thing, and who made or runs it
   /的那(?:一)?[个位家起项名件只][^，。？?]{0,10}?(?:是谁|由谁|被谁)/,
-  /\b(?:the|a|an)\s+(?:[\w-]+\s+){0,3}?(?:that|which|who|whose)\s+(?!is\b|are\b|was\b|were\b)\w+/i,
+  /\b(?:the|a|an)\s+(?:[\w-]+\s+){0,3}?(?:that|which|who|whom|whose|where|in which|from whom)\s+(?!is\b|are\b|was\b|were\b)\w+/i,
+  /\b(?:from|by|to|with)\s+whom\b[^?]{1,120}\b(?:by|from|in|of)\b/i,
   /\bof the\b[^?]{0,80}?\bof (?:the\b|[A-Z])/,
+  /\bof (?:the\b|[A-Z][\w.-]*)\s+[^?]{0,60}?(?:'s\b|\b(?:where|that|which|who|whose|in which)\b)/,
+  /\bthe\s+(?:[\w-]+\s+){1,4}(?:supporting|named after|founded by|located in|headquartered in|operated by|owned by|made by|created by|bordering|sharing)\s+(?:the|a|an)\b/i,
   /'s\s+[\w-]+(?:\s+[\w-]+)?'s\b/,
   /\b(?:where|when) (?:was|did|is) the\s+[\w-]+\s+(?:that|which|who)\b/i,
   /的[^，。？?、\s]{1,12}的[^，。？?、\s]{1,12}(是谁|是什么|是哪|在哪|叫什么|有哪些|有多少)/,
@@ -362,7 +373,7 @@ export function classifyQuestion(full: string): QuestionRoute {
   if (TIMELINE.some((re) => re.test(question))) return { kind: 'timeline', range, by: 'rule:timeline' };
   // before the counts and lists: what those would enumerate is the thing the question has yet to find
   if (isChainQuestion(full)) return { kind: 'multihop', range, by: 'rule:chain' };
-  if (SUPERLATIVE_HOP.test(question)) return { kind: 'multihop', range, by: 'rule:multihop' };
+  if (SUPERLATIVE_HOP.test(question) || NESTED_MULTIHOP_EN.some((re) => re.test(question))) return { kind: 'multihop', range, by: 'rule:multihop' };
   if (AGGREGATE.some((re) => re.test(question))) return { kind: 'aggregate', range, by: 'rule:aggregate' };
   if (isListQuestion(question)) return { kind: 'list', range, by: 'rule:list' };
   if (MULTIHOP.some((re) => re.test(question))) return { kind: 'multihop', range, by: 'rule:multihop' };

@@ -4,7 +4,10 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { buildPreflightMap, extractExplicitSubjectCodes, formatPreflightMap, type PreflightMap } from '../src/pack/preflight.js';
 import { createContext } from '../src/context.js';
+import { sync } from '../src/ingest/sync.js';
 import { toVectorLiteral } from '../src/store/db.js';
+import { namedEntities } from '../src/search/facts.js';
+import { namedSubjects } from '../src/search/subjects.js';
 import { readEvalMcpTag, taggedMcpUrl } from '../src/eval/toolhost.js';
 import { DIAGNOSTIC_SYSTEMS, SYSTEMS } from '../src/eval/systems/index.js';
 import { wikiWithSources } from '../src/eval/systems/llm-wiki.js';
@@ -250,6 +253,154 @@ describe('preflight knowledge map', () => {
       expect(pf.entities.some((e) => e.name === '本行')).toBe(false);
       expect(pf.hop2Paths?.some((h) => h.isBridge && h.via === 'Blackwell')).toBe(true);
       expect(pf.claims.some((c) => c.conflict === true)).toBe(true);
+    } finally {
+      await ctx.datasources.closeAll();
+      await ctx.store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves single-seed 2-hop chains, enforces per-seed relation fairness, and renders multi-hop chain leads', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'knode-pf-mh-'));
+    const ctx = await createContext(dir);
+    try {
+      await ctx.store.query(
+        `INSERT INTO entities (id, name, type, aliases, description, mention_count, wiki_path)
+         VALUES
+           ('ent-wekl', 'WEKL', 'organization', '[]'::jsonb, 'Radio station', 2, 'wiki/entities/wekl.md'),
+           ('ent-augusta', 'Augusta', 'location', '[]'::jsonb, 'City', 4, 'wiki/entities/augusta.md'),
+           ('ent-georgia', 'Georgia', 'location', '[]'::jsonb, 'US state', 6, 'wiki/entities/georgia.md'),
+           ('ent-thai', 'Thailand', 'location', '[]'::jsonb, 'Country', 30, 'wiki/entities/thailand.md'),
+           ('ent-king', 'King Sai Setthathirat', 'person', '["Setthathirath"]'::jsonb, 'Monarch', 2, 'wiki/entities/setthathirat.md'),
+           ('ent-laos', 'Laos', 'location', '[]'::jsonb, 'Country', 8, 'wiki/entities/laos.md')`,
+      );
+      await ctx.store.query(
+        `INSERT INTO entity_alias_keys (entity_id, kind, alias_key)
+         VALUES
+           ('ent-wekl', 'exact', 'wekl'),
+           ('ent-thai', 'exact', 'thailand'),
+           ('ent-king', 'exact', 'king sai setthathirat'),
+           ('ent-king', 'exact', 'setthathirath')`,
+      );
+      // Add 10 high-weight Thailand edges so a global LIMIT or unfair sort would starve King Sai Setthathirat
+      for (let idx = 1; idx <= 10; idx += 1) {
+        await ctx.store.query(
+          `INSERT INTO entities (id, name, type, aliases, mention_count) VALUES ($1, $2, 'location', '[]'::jsonb, 3)`,
+          [`ent-t${idx}`, `ThaiNeighbor${idx}`],
+        );
+        await ctx.store.query(
+          `INSERT INTO relations (id, source_id, target_id, type, weight) VALUES ($1, 'ent-thai', $2, 'related_to', 10)`,
+          [`rel-t${idx}`, `ent-t${idx}`],
+        );
+      }
+      await ctx.store.query(
+        `INSERT INTO relations (id, source_id, target_id, type, weight)
+         VALUES
+           ('rel-wekl-1', 'ent-wekl', 'ent-augusta', 'located_in', 3),
+           ('rel-wekl-2', 'ent-augusta', 'ent-georgia', 'located_in', 3),
+           ('rel-king-1', 'ent-king', 'ent-laos', 'citizen_of', 1)`,
+      );
+
+      // Single-seed 4-hop question: Augusta -> Georgia has overlap === 0 with question terms, yet must survive
+      const pfSingle = await buildPreflightMap(
+        ctx,
+        'Which county shares a border with the county where the most populous city in the state where WEKL operates is located?',
+      );
+      expect(pfSingle.hop2Paths?.some((h) => h.chain.includes('Augusta') && h.chain.includes('Georgia'))).toBe(true);
+      expect(pfSingle.walkSteps?.some((s) => s.source === 'WEKL' && s.target === 'Augusta')).toBe(true);
+      const md = formatPreflightMap(pfSingle);
+      expect(md).toContain('**Multi-Hop Chain Leads**');
+      expect(md).toContain('Georgia');
+
+      // Hub fairness: Thailand has 10 weight-10 edges, King Sai Setthathirat has 1 weight-1 edge
+      const pfFair = await buildPreflightMap(
+        ctx,
+        'What is the natural boundary between Thailand and the country Setthathirath is a citizen of?',
+        { maxRelations: 6 },
+      );
+      expect(pfFair.relations.some((r) => r.source === 'King Sai Setthathirat' && r.target === 'Laos')).toBe(true);
+    } finally {
+      await ctx.datasources.closeAll();
+      await ctx.store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('surfaces (RENAME/HISTORY) claims and prioritizes [primary] entity documents', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'knode-pf-primary-'));
+    const docsDir = path.join(dir, 'raw', 'docs');
+    fs.mkdirSync(docsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(docsDir, 'stanley-cup-trivia.md'),
+      '# Stanley Cup Trivia\n\nToronto Maple Leafs Stanley Cup history trivia mentions Toronto Maple Leafs winning championships many times.\n',
+    );
+    fs.writeFileSync(
+      path.join(docsDir, 'toronto-maple-leafs.md'),
+      '# Toronto Maple Leafs\n\nThe Toronto Maple Leafs won their first Stanley Cup under that name in 1932.\n',
+    );
+    const ctx = await createContext(dir);
+    try {
+      await sync(ctx);
+      await ctx.store.query(
+        `INSERT INTO entities (id, name, type, aliases, description, mention_count)
+         VALUES ('ent-leafs', 'Toronto Maple Leafs', 'organization', '["Maple Leafs"]'::jsonb, 'NHL team', 12)`,
+      );
+      await ctx.store.query(
+        `INSERT INTO entity_alias_keys (entity_id, kind, alias_key)
+         VALUES
+           ('ent-leafs', 'exact', 'toronto maple leafs'),
+           ('ent-leafs', 'exact', 'maple leafs')`,
+      );
+      await ctx.store.query(
+        `INSERT INTO claims (id, subject_id, type, attribute, statement, status, kind, valid_from)
+         VALUES
+           ('cl-1', 'ent-leafs', 'fact', 'sport', 'Toronto Maple Leafs play ice hockey in the NHL', 'fact', 'fact', '2020-01-01T00:00:00Z'),
+           ('cl-2', 'ent-leafs', 'fact', 'name', 'Toronto Maple Leafs were formerly known as the Toronto St. Patricks until 1927', 'fact', 'fact', '1927-02-14T00:00:00Z')`,
+      );
+
+      const map = await buildPreflightMap(ctx, 'When did the Toronto Maple Leafs first win the Stanley Cup?');
+      expect(map.files[0]?.path).toBe('raw/docs/toronto-maple-leafs.md');
+      expect(map.files[0]?.channels[0]).toBe('primary');
+      const renameClaim = map.claims.find((c) => c.statement.includes('formerly known as'));
+      expect(renameClaim?.renameHistory).toBe(true);
+
+      const formatted = formatPreflightMap(map);
+      expect(formatted).toContain('[primary');
+      expect(formatted).toContain('(RENAME/HISTORY)');
+    } finally {
+      await ctx.datasources.closeAll();
+      await ctx.store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('filters ambiguous shared alias-only entity matches across namedEntities and namedSubjects', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'knode-pf-alias-'));
+    const ctx = await createContext(dir);
+    try {
+      await ctx.store.query(
+        `INSERT INTO entities (id, name, type, aliases, mention_count)
+         VALUES
+           ('ent-hz-team', '杭州平台组', 'organization', '[]'::jsonb, 20),
+           ('ent-xm-sla', '厦门平台组服务可用性', 'concept', '["服务可用性"]'::jsonb, 15),
+           ('ent-wh-sla', '武汉平台组服务可用性', 'concept', '["服务可用性"]'::jsonb, 15)`,
+      );
+      await ctx.store.query(
+        `INSERT INTO entity_alias_keys (entity_id, kind, alias_key)
+         VALUES
+           ('ent-hz-team', 'exact', '杭州平台组'),
+           ('ent-xm-sla', 'exact', '厦门平台组服务可用性'),
+           ('ent-xm-sla', 'exact', '服务可用性'),
+           ('ent-wh-sla', 'exact', '武汉平台组服务可用性'),
+           ('ent-wh-sla', 'exact', '服务可用性')`,
+      );
+
+      const q = '杭州平台组在2024年各周服务可用性的平均值是多少？';
+      const ids = await namedEntities(ctx.store, q);
+      expect(ids).toEqual(['ent-hz-team']);
+
+      const subjects = await namedSubjects(ctx.store, q);
+      expect(subjects.map((s) => s.text)).toEqual(['杭州平台组']);
     } finally {
       await ctx.datasources.closeAll();
       await ctx.store.close();

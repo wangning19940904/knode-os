@@ -114,17 +114,182 @@ export async function tableFactsForAsk(
     { embedder: opts.embedder },
   ).catch(() => null);
 
-  if (!matrix || !matrix.rows.length) return null;
-  const { facts, cells } = matrixToFacts(matrix);
+  if (matrix && matrix.rows.length) {
+    const { facts, cells } = matrixToFacts(matrix);
+    if (facts.length) {
+      return {
+        facts,
+        summary: {
+          metrics,
+          subjects: new Set(matrix.rows.map((r) => r.subject)).size,
+          rows: facts.length,
+          cells,
+        },
+        ...(matrix.coverage ? { coverage: matrix.coverage } : {}),
+      };
+    }
+  }
+
+  // Fallback for transposed tables where row labels are time periods (e.g. "2024年第1周")
+  // and column headers (`period`) hold the metric names (e.g. "服务可用性", "支付成功率").
+  return queryTransposedTableFacts(store, metrics, querySubjects, periods, opts.paths);
+}
+
+const TRANSPOSED_ROWS_MAX = 120;
+
+function escapeLike(raw: string): string {
+  return `%${raw.replace(/[%_\\]/g, (ch) => `\\${ch}`)}%`;
+}
+
+async function queryTransposedTableFacts(
+  store: Store,
+  metrics: readonly string[],
+  subjects: readonly string[] | undefined,
+  periods: readonly string[],
+  paths: readonly string[] | undefined,
+): Promise<AskTableFactsResult | null> {
+  const metricPatterns = metrics
+    .map((m) => m.trim())
+    .filter((m) => m.length >= 2)
+    .map(escapeLike);
+  if (!metricPatterns.length) return null;
+
+  const metricLowerSet = new Set(metrics.map((m) => m.toLowerCase()));
+  const filteredSubjects = (subjects ?? []).filter((s) => {
+    const low = s.toLowerCase();
+    return low.length >= 2 && !metricLowerSet.has(low);
+  });
+
+  const params: unknown[] = [metricPatterns];
+  const where: string[] = [`tf.period ILIKE ANY($1::text[])`];
+
+  if (filteredSubjects.length > 0) {
+    params.push(filteredSubjects.map(escapeLike));
+    where.push(`tf.subject ILIKE ANY($${params.length}::text[])`);
+  } else if (paths?.length) {
+    params.push(paths.slice(0, 16));
+    where.push(`tf.source_path = ANY($${params.length}::text[])`);
+  }
+
+  if (periods.length > 0) {
+    const periodPatterns = periods.map(escapeLike);
+    params.push(periodPatterns);
+    const idx = params.length;
+    where.push(`(tf.label ILIKE ANY($${idx}::text[]) OR tf.doc_period ILIKE ANY($${idx}::text[]) OR tf.source_path ILIKE ANY($${idx}::text[]))`);
+  }
+
+  params.push(TRANSPOSED_ROWS_MAX);
+  type TransposedTableRow = {
+    subject: string;
+    label: string;
+    period: string;
+    value_num: number | null;
+    value_text: string;
+    unit: string | null;
+    source_path: string;
+    line: number | null;
+  };
+  const rows = await store
+    .query<TransposedTableRow>(
+      `SELECT tf.subject, tf.label, tf.period, tf.value_num, tf.value_text, tf.unit, tf.source_path, tf.line
+         FROM table_facts tf
+        WHERE ${where.join(' AND ')}
+        ORDER BY tf.period, tf.source_path, tf.line NULLS LAST, tf.label
+        LIMIT $${params.length}`,
+      params,
+    )
+    .catch((): TransposedTableRow[] => []);
+
+  if (!rows.length) return null;
+
+  const byMetricAndPath = new Map<string, TransposedTableRow[]>();
+  const byMetricNumeric = new Map<string, { nums: number[]; unit: string | null; subject: string; paths: Set<string> }>();
+  for (const row of rows) {
+    const groupKey = `${row.period}\0${row.source_path}`;
+    const bucket = byMetricAndPath.get(groupKey);
+    if (bucket) bucket.push(row);
+    else byMetricAndPath.set(groupKey, [row]);
+
+    if (row.value_num !== null && Number.isFinite(Number(row.value_num))) {
+      const numVal = Number(row.value_num);
+      const rowSubjLower = row.subject.toLowerCase();
+      const matchedSubj = filteredSubjects.find((subj) => {
+        const low = subj.toLowerCase();
+        return rowSubjLower.includes(low) || low.includes(rowSubjLower);
+      });
+      const entry = byMetricNumeric.get(row.period) ?? {
+        nums: [],
+        unit: row.unit,
+        subject: matchedSubj ?? row.subject,
+        paths: new Set<string>(),
+      };
+      entry.nums.push(numVal);
+      entry.paths.add(row.source_path);
+      byMetricNumeric.set(row.period, entry);
+    }
+  }
+
+  const facts: AskTableFactsResult['facts'] = [];
+  for (const [metricName, agg] of byMetricNumeric) {
+    if (agg.nums.length < 2) continue;
+    const sum = agg.nums.reduce((acc, v) => acc + v, 0);
+    const mean = sum / agg.nums.length;
+    const min = Math.min(...agg.nums);
+    const max = Math.max(...agg.nums);
+    const unitSuffix = agg.unit ? agg.unit : '';
+    const periodNote = periods.length ? ` (${periods.join(', ')})` : '';
+    facts.push({
+      id: `table-transposed-agg:${agg.subject}:${metricName}`,
+      subject: agg.subject,
+      object: null,
+      type: 'table',
+      statement: `${agg.subject} — ${metricName}${periodNote} [computed over ${agg.nums.length} table rows across ${agg.paths.size} docs]: mean=${mean.toFixed(6)}${unitSuffix}, sum=${sum.toFixed(6)}${unitSuffix}, min=${min}${unitSuffix}, max=${max}${unitSuffix}`,
+      status: 'fact',
+      kind: 'fact',
+      startDate: null,
+      endDate: null,
+      eventDate: null,
+      date: periods[0] ?? null,
+      path: [...agg.paths][0] ?? null,
+      chunkId: null,
+    });
+  }
+
+  let cells = 0;
+  for (const [, groupRows] of byMetricAndPath) {
+    if (facts.length >= ASK_TABLE_ROWS_MAX) break;
+    const first = groupRows[0];
+    const entries = groupRows.map((row) => {
+      cells += 1;
+      const ref = row.line ? `${row.source_path}#L${row.line}` : row.source_path;
+      const unitPart = row.unit && !row.value_text.includes(row.unit) ? ` ${row.unit}` : '';
+      return `${row.label}: ${row.value_text}${unitPart} @ ${ref}`;
+    });
+    facts.push({
+      id: `table-transposed:${first.source_path}:${first.period}`,
+      subject: first.subject,
+      object: null,
+      type: 'table',
+      statement: `${first.subject} — ${first.period}: ${entries.join('; ')}`,
+      status: 'fact',
+      kind: 'fact',
+      startDate: null,
+      endDate: null,
+      eventDate: null,
+      date: periods[0] ?? null,
+      path: first.source_path,
+      chunkId: null,
+    });
+  }
+
   if (!facts.length) return null;
   return {
     facts,
     summary: {
-      metrics,
-      subjects: new Set(matrix.rows.map((r) => r.subject)).size,
+      metrics: [...new Set(rows.map((r) => r.period))],
+      subjects: new Set(rows.map((r) => r.subject)).size,
       rows: facts.length,
       cells,
     },
-    ...(matrix.coverage ? { coverage: matrix.coverage } : {}),
   };
 }

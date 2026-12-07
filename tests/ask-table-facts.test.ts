@@ -10,6 +10,7 @@ import { ask } from '../src/search/ask.js';
 import { queryClaims } from '../src/store/claims.js';
 import { knownMetricsInText, labelKey } from '../src/tables/labels.js';
 import { subjectNeedleMatches, tableMatrix } from '../src/tables/store.js';
+import { tableFactsForAsk } from '../src/search/table-facts.js';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'knode-ask-table-'));
 const opened: AppContext[] = [];
@@ -253,5 +254,37 @@ describe('table facts bilingual aliases, semantic fallback, and Ask integration'
     expect(tickerRes.rows).toEqual([]);
     expect(tickerRes.coverage?.missingSubjects).toEqual(['KE']);
     expect(tickerRes.note).toContain('INCOMPLETE COVERAGE');
+  });
+
+  it('falls back to transposed table_facts when row labels are periods and column headers are metrics', async () => {
+    const dir = path.join(tmp, 'transposed');
+    fs.mkdirSync(dir, { recursive: true });
+    const ctx = await createContext(dir);
+    opened.push(ctx);
+
+    const rows = [
+      ['doc-q1', 'raw/docs/quarterly/2024-q1.md', '杭州平台组季度复盘 · 2024年第一季度', '2024年第1周', '2024年第1周', '服务可用性', '2024-Q1', 99.9, '99.900%', '%', 17],
+      ['doc-q1', 'raw/docs/quarterly/2024-q1.md', '杭州平台组季度复盘 · 2024年第一季度', '2024年第2周', '2024年第2周', '服务可用性', '2024-Q1', 99.92, '99.920%', '%', 18],
+      ['doc-q2', 'raw/docs/quarterly/2024-q2.md', '杭州平台组季度复盘 · 2024年第二季度', '2024年第14周', '2024年第14周', '服务可用性', '2024-Q2', 99.94, '99.940%', '%', 17],
+    ] as const;
+    await ctx.store.exec(`INSERT INTO documents (id, root, path, title, sha256, status) VALUES ('doc-q1', 'docs', 'raw/docs/quarterly/2024-q1.md', 'Q1', 'h1', 'indexed'), ('doc-q2', 'docs', 'raw/docs/quarterly/2024-q2.md', 'Q2', 'h2', 'indexed')`);
+    for (const r of rows) {
+      await ctx.store.query(
+        `INSERT INTO table_facts (scope_id, table_no, table_line, col, parser, tx_from, document_id, source_path, subject, label, label_key, period, doc_period, value_num, value_text, unit, line)
+         VALUES ('default', 1, 15, 2, 'markdown', now(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+        [...r],
+      );
+    }
+
+    const res = await tableFactsForAsk(ctx.store, '杭州平台组在2024年各周服务可用性的平均值是多少？', [
+      { id: 'ent-pmo', ids: ['ent-pmo'], text: '项目管理办公室', concept: false },
+      { id: 'ent-hz', ids: ['ent-hz'], text: '杭州平台组', concept: false },
+    ]);
+    expect(res).not.toBeNull();
+    expect(res!.facts.length).toBeGreaterThanOrEqual(3);
+    expect(res!.facts[0].subject).toBe('杭州平台组');
+    expect(res!.facts[0].statement).toContain('computed over 3 table rows across 2 docs');
+    expect(res!.facts[0].statement).toContain('mean=99.920000%');
+    expect(res!.facts.some((f) => f.statement.includes('2024年第14周: 99.940%'))).toBe(true);
   });
 });

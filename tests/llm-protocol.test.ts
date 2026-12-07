@@ -21,13 +21,15 @@ interface Fake {
   refuseTemperature: boolean;
   /** Answer json_object mode the way Anthropic's OpenAI-compatible endpoint does. */
   refuseResponseFormat: boolean;
+  /** Return HTTP 200 with an error body, as the eval shim does once headers are sent. */
+  http200Error: string | null;
 }
 
 const TEMPERATURE_REFUSED = { error: { message: "Unsupported parameter: 'temperature' is not supported with this model.", type: 'invalid_request_error', param: 'temperature' } };
 const RESPONSE_FORMAT_REFUSED = { error: { code: 'invalid_request_error', message: "response_format.type: Input should be 'json_schema'", type: 'invalid_request_error', param: null } };
 
 async function startFake(opts: { responses?: boolean } = {}): Promise<Fake> {
-  const state: Fake = { url: '', close: async () => {}, hits: [], responsesRoute: opts.responses ?? true, refuseTemperature: false, refuseResponseFormat: false };
+  const state: Fake = { url: '', close: async () => {}, hits: [], responsesRoute: opts.responses ?? true, refuseTemperature: false, refuseResponseFormat: false, http200Error: null };
   const app = new Hono();
 
   app.post('/v1/responses', async (c) => {
@@ -38,6 +40,7 @@ async function startFake(opts: { responses?: boolean } = {}): Promise<Fake> {
     if (state.refuseTemperature && 'temperature' in body) return c.json(TEMPERATURE_REFUSED, 400);
     // the probe sends a model and no input; a real endpoint validates and complains
     if (!body.input) return c.json({ error: { message: 'missing input' } }, 400);
+    if (state.http200Error) return c.json({ error: { message: state.http200Error, type: 'backend_error' } }, 200);
     return c.json({
       object: 'response',
       status: 'completed',
@@ -54,6 +57,7 @@ async function startFake(opts: { responses?: boolean } = {}): Promise<Fake> {
     state.hits.push({ path: '/chat/completions', body });
     if (state.refuseTemperature && 'temperature' in body) return c.json(TEMPERATURE_REFUSED, 400);
     if (state.refuseResponseFormat && 'response_format' in body) return c.json(RESPONSE_FORMAT_REFUSED, 400);
+    if (state.http200Error) return c.json({ error: { message: state.http200Error, type: 'backend_error' } }, 200);
     return c.json({ choices: [{ index: 0, message: { role: 'assistant', content: 'from chat' }, finish_reason: 'stop' }] });
   });
 
@@ -206,5 +210,11 @@ describe('llm protocol negotiation', () => {
     expect(fake.hits.at(-1)!.body.reasoning_effort).toBe('xhigh');
     await chat.complete([{ role: 'user', content: 'hi' }], { effort: 'default' });
     expect(fake.hits.at(-1)!.body.reasoning_effort).toBeUndefined();
+  });
+
+  it('surfaces HTTP 200 backend error bodies instead of crashing on missing choices', async () => {
+    fake.http200Error = 'codex exec failed on worker-1: os error 2';
+    await expect(clientFor(fake, { protocol: 'chat' }).complete([{ role: 'user', content: 'hi' }])).rejects.toThrow('codex exec failed on worker-1: os error 2');
+    await expect(clientFor(fake, { protocol: 'responses' }).complete([{ role: 'user', content: 'hi' }])).rejects.toThrow('codex exec failed on worker-1: os error 2');
   });
 });

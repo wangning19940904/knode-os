@@ -255,12 +255,48 @@ export async function matchEntities(
     p.list,
   );
   const said = utterance.toLowerCase();
-  const ranked = rows
+  const candidates = rows
     // tier-0 concept fragments (e.g. 2-char co-occurrence tokens) are too noisy to anchor a pack
     .filter((e) => e.type !== 'concept' || e.name.length >= 4)
     // a Latin name is a word of the utterance, not letters inside one: "PE" is not in "papers", "IC" not in "which"
-    .filter((e) => [e.name, ...(Array.isArray(e.aliases) ? e.aliases : [])].some((n) => typeof n === 'string' && n.length >= 2 && namedIn(said, n.toLowerCase())))
-    .sort((a, b) => typeRank(a.type) - typeRank(b.type) || b.name.length - a.name.length || b.mention_count - a.mention_count);
+    .map((e) => {
+      const nameMatched = e.name.length >= 2 && namedIn(said, e.name.toLowerCase());
+      const matchedAliases = (Array.isArray(e.aliases) ? e.aliases : []).filter(
+        (a): a is string => typeof a === 'string' && a.length >= 2 && namedIn(said, a.toLowerCase()),
+      );
+      return { entity: e, nameMatched, matchedAliases };
+    })
+    .filter((item) => item.nameMatched || item.matchedAliases.length > 0);
+
+  const directNames = new Set(candidates.filter((item) => item.nameMatched).map((item) => item.entity.name.toLowerCase()));
+  const aliasEntityCounts = new Map<string, number>();
+  for (const item of candidates) {
+    if (item.nameMatched) continue;
+    for (const alias of item.matchedAliases) {
+      const key = alias.toLowerCase();
+      aliasEntityCounts.set(key, (aliasEntityCounts.get(key) ?? 0) + 1);
+    }
+  }
+
+  const ranked = candidates
+    .filter((item) => {
+      if (item.nameMatched) return true;
+      const hasUniqueAlias = item.matchedAliases.some((alias) => (aliasEntityCounts.get(alias.toLowerCase()) ?? 0) <= 1);
+      if (hasUniqueAlias) return true;
+      const nameLower = item.entity.name.toLowerCase();
+      for (const direct of directNames) {
+        if (nameLower.includes(direct) || direct.includes(nameLower)) return true;
+      }
+      return false;
+    })
+    .sort(
+      (a, b) =>
+        Number(b.nameMatched) - Number(a.nameMatched) ||
+        typeRank(a.entity.type) - typeRank(b.entity.type) ||
+        b.entity.name.length - a.entity.name.length ||
+        b.entity.mention_count - a.entity.mention_count,
+    )
+    .map((item) => item.entity);
   const kept: EntityRow[] = [];
   for (const e of ranked) {
     if (kept.length >= max) break;

@@ -58,11 +58,49 @@ export const isConceptWord = (text: string) => /[a-z]/.test(text) && !/[A-Z0-9]/
 /** The things a question names, in the order it names them, each once. */
 export async function namedSubjects(store: Store, question: string): Promise<Subject[]> {
   const { index } = await tier0Known(store);
+  const loweredQuestion = question.toLowerCase();
+  const rawSpans = findLinks(question, index).sort((a, b) => a.start - b.start);
+  const directNames = new Set<string>();
+  const aliasOnlyKeys = new Set<string>();
+  for (const s of rawSpans) {
+    if (!s.candidate.id) continue;
+    const nameLower = s.candidate.name.toLowerCase();
+    if (nameLower.length >= 2 && loweredQuestion.includes(nameLower)) directNames.add(nameLower);
+    else aliasOnlyKeys.add(s.key);
+  }
+  const aliasOwners = new Map<string, { id: string; name: string }[]>();
+  if (aliasOnlyKeys.size > 0) {
+    const ownerRows = await store
+      .query<{ alias_key: string; id: string; name: string }>(
+        `SELECT k.alias_key, e.id, e.name
+           FROM entity_alias_keys k
+           JOIN entities e ON e.id = k.entity_id
+          WHERE k.kind = 'exact'
+            AND k.alias_key = ANY($1::text[])
+            AND e.tx_to IS NULL
+            AND e.canonical_id IS NULL`,
+        [[...aliasOnlyKeys]],
+      )
+      .catch(() => [] as { alias_key: string; id: string; name: string }[]);
+    for (const row of ownerRows) {
+      const bucket = aliasOwners.get(row.alias_key);
+      if (bucket) bucket.push({ id: row.id, name: row.name });
+      else aliasOwners.set(row.alias_key, [{ id: row.id, name: row.name }]);
+    }
+  }
   const seen = new Set<string>();
   const spans: { id: string; text: string; inside: boolean }[] = [];
-  for (const s of findLinks(question, index).sort((a, b) => a.start - b.start)) {
+  for (const s of rawSpans) {
     const id = s.candidate.id;
     if (!id || seen.has(id)) continue;
+    const nameLower = s.candidate.name.toLowerCase();
+    if (!(nameLower.length >= 2 && loweredQuestion.includes(nameLower))) {
+      const owners = aliasOwners.get(s.key);
+      if (owners && owners.length > 1) {
+        const compatible = [...directNames].some((direct) => nameLower.includes(direct) || direct.includes(nameLower));
+        if (!compatible) continue;
+      }
+    }
     seen.add(id);
     const text = question.slice(s.start, s.end);
     // Latin words inside a run of others are part of a phrase ("the Basic Earnings Per Share of"), not a name given

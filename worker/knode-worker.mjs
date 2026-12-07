@@ -77,6 +77,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 
 /* ------------------------------- options -------------------------------- */
@@ -1400,14 +1401,18 @@ function checkEvalSession(task, family) {
 
 /* An archive (a copy of src/work/eval-archive.ts): gzip over `KPA1\n`, then per file a JSON line {p, n} and its bytes. */
 const ARCHIVE_MAX_BYTES = 2 * 1024 ** 3;
+const gunzipAsync = promisify(zlib.gunzip);
+const yieldTick = () => new Promise((resolve) => setImmediate(resolve));
 const downloads = new Map(); // sha → Promise<Buffer>
+const unpacks = new Map(); // sha → Promise<string>
 
-function archiveEntries(gzip, sha256) {
-  const raw = zlib.gunzipSync(gzip, { maxOutputLength: ARCHIVE_MAX_BYTES + 64 * 1024 * 1024 });
+async function archiveEntriesAsync(gzip, sha256) {
+  const raw = await gunzipAsync(gzip, { maxOutputLength: ARCHIVE_MAX_BYTES + 64 * 1024 * 1024 });
   if (crypto.createHash('sha256').update(raw).digest('hex') !== sha256) throw new Error(`archive ${sha256.slice(0, 12)} does not match its id`);
   if (raw.subarray(0, 5).toString() !== 'KPA1\n') throw new Error('not a knode archive');
   const out = [];
   let at = 5;
+  let count = 0;
   while (at < raw.length) {
     const nl = raw.indexOf(10, at);
     if (nl < 0) throw new Error('a torn archive entry');
@@ -1420,6 +1425,7 @@ function archiveEntries(gzip, sha256) {
     }
     out.push({ path: p, data: raw.subarray(nl + 1, nl + 1 + n) });
     at = nl + 1 + n;
+    if (++count % 2000 === 0) await yieldTick();
   }
   return out;
 }
@@ -1429,19 +1435,19 @@ function evalArchive(sha256) {
   const file = path.join(evalCacheDir, `${sha256}.kpa`);
   if (fs.existsSync(file)) {
     const now = new Date();
-    fs.utimesSync(file, now, now);
-    return Promise.resolve(fs.readFileSync(file));
+    fs.promises.utimes(file, now, now).catch(() => {});
+    return fs.promises.readFile(file);
   }
   if (!downloads.has(sha256)) {
     downloads.set(sha256, (async () => {
       const res = await fetch(`${base}/eval-archives/${sha256}`, { headers: { authorization: `Bearer ${token}`, ...extraHeaders }, signal: AbortSignal.timeout(30 * 60_000) });
       if (!res.ok) throw new Error(`archive ${sha256.slice(0, 12)}: ${res.status} ${(await res.text()).slice(0, 200)}`);
       const gzip = Buffer.from(await res.arrayBuffer());
-      archiveEntries(gzip, sha256); // checked before it is kept
-      fs.mkdirSync(evalCacheDir, { recursive: true, mode: 0o700 });
+      await archiveEntriesAsync(gzip, sha256); // checked before it is kept
+      await fs.promises.mkdir(evalCacheDir, { recursive: true, mode: 0o700 });
       const partial = `${file}.${process.pid}.part`;
-      fs.writeFileSync(partial, gzip, { mode: 0o600 });
-      fs.renameSync(partial, file);
+      await fs.promises.writeFile(partial, gzip, { mode: 0o600 });
+      await fs.promises.rename(partial, file);
       log(`eval: archive ${sha256.slice(0, 12)} downloaded (${Math.round(gzip.length / 1024)} KB)`);
       return gzip;
     })().finally(() => downloads.delete(sha256)));
@@ -1449,12 +1455,140 @@ function evalArchive(sha256) {
   return downloads.get(sha256);
 }
 
-/** Archives no session has read for a day go. */
-function pruneEvalCache() {
+function execSilent(bin, argv) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, argv, { stdio: 'ignore' });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`${bin} ${argv.join(' ')} exited with ${code}`));
+    });
+  });
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
-    for (const name of fs.readdirSync(evalCacheDir)) {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+/**
+ * Unpack an archive once into a shared read-only directory under evalCacheDir (`<sha256>.dir`)
+ * using async batched writes and a cross-process lock dir so 25 local workers do not contend on
+ * unpacking 100k files synchronously or starve their 30s lease renewal timers.
+ */
+function evalUnpackedDir(sha256) {
+  const baseDir = path.join(evalCacheDir, `${sha256}.dir`);
+  if (fs.existsSync(baseDir)) {
+    const now = new Date();
+    fs.promises.utimes(baseDir, now, now).catch(() => {});
+    return Promise.resolve(baseDir);
+  }
+  if (!unpacks.has(sha256)) {
+    unpacks.set(sha256, (async () => {
+      await fs.promises.mkdir(evalCacheDir, { recursive: true, mode: 0o700 });
+      const lockDir = `${baseDir}.lock`;
+      const pidFile = path.join(lockDir, 'pid');
+      for (;;) {
+        if (fs.existsSync(baseDir)) {
+          const now = new Date();
+          fs.promises.utimes(baseDir, now, now).catch(() => {});
+          return baseDir;
+        }
+        let locked = false;
+        try {
+          await fs.promises.mkdir(lockDir, { mode: 0o700 });
+          locked = true;
+          await fs.promises.writeFile(pidFile, `${process.pid}\n`, { mode: 0o600 }).catch(() => {});
+        } catch (err) {
+          if (err?.code !== 'EEXIST') throw err;
+          // Check for a dead/stale lock left by a crashed worker
+          try {
+            const st = await fs.promises.stat(lockDir);
+            const holderPid = Number((await fs.promises.readFile(pidFile, 'utf8').catch(() => '')).trim());
+            const stale = Date.now() - st.mtimeMs > 20 * 60_000 || (holderPid > 0 && !pidAlive(holderPid) && Date.now() - st.mtimeMs > 5_000);
+            if (stale) await fs.promises.rm(lockDir, { recursive: true, force: true }).catch(() => {});
+          } catch {
+            // lock vanished concurrently
+          }
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          continue;
+        }
+        if (locked) {
+          const tmpDir = `${baseDir}.${process.pid}.tmp`;
+          try {
+            if (fs.existsSync(baseDir)) return baseDir;
+            const t0 = Date.now();
+            const gzip = await evalArchive(sha256);
+            const entries = await archiveEntriesAsync(gzip, sha256);
+            await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+            await fs.promises.mkdir(tmpDir, { recursive: true });
+            const dirs = new Set();
+            for (const e of entries) {
+              const dir = path.dirname(e.path);
+              if (dir && dir !== '.') dirs.add(dir);
+            }
+            const dirList = [...dirs];
+            for (let i = 0; i < dirList.length; i += 32) {
+              await Promise.all(dirList.slice(i, i + 32).map((d) => fs.promises.mkdir(path.join(tmpDir, d), { recursive: true })));
+            }
+            const WRITE_BATCH = 64;
+            for (let i = 0; i < entries.length; i += WRITE_BATCH) {
+              const slice = entries.slice(i, i + WRITE_BATCH);
+              await Promise.all(slice.map((e) => fs.promises.writeFile(path.join(tmpDir, e.path), e.data, { mode: 0o444 })));
+            }
+            await fs.promises.rename(tmpDir, baseDir);
+            log(`eval: unpacked archive ${sha256.slice(0, 12)} (${entries.length} files in ${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+            return baseDir;
+          } finally {
+            await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+            await fs.promises.rm(lockDir, { recursive: true, force: true }).catch(() => {});
+          }
+        }
+      }
+    })().finally(() => unpacks.delete(sha256)));
+  }
+  return unpacks.get(sha256);
+}
+
+/** Materialize a fresh isolated read-only copy of an archive into `cwd` without blocking the event loop. */
+async function materializeArchive(sha256, cwd) {
+  const baseDir = await evalUnpackedDir(sha256);
+  if (process.platform === 'darwin') {
+    try {
+      await execSilent('/bin/cp', ['-cR', `${baseDir}/.`, cwd]);
+      return;
+    } catch {
+      // Fall back if cross-volume or APFS clone unavailable
+    }
+  }
+  if (process.platform === 'linux') {
+    try {
+      await execSilent('/bin/cp', ['-al', `${baseDir}/.`, cwd]);
+      return;
+    } catch {
+      // Fall back to async recursive copy
+    }
+  }
+  await fs.promises.cp(baseDir, cwd, { recursive: true });
+}
+
+/** Archives no session has read for a day go. */
+async function pruneEvalCache() {
+  try {
+    for (const name of await fs.promises.readdir(evalCacheDir)) {
       const f = path.join(evalCacheDir, name);
-      if (Date.now() - fs.statSync(f).mtimeMs > 24 * 3_600_000) fs.rmSync(f, { force: true });
+      const st = await fs.promises.stat(f).catch(() => null);
+      if (!st) continue;
+      const isTemp = name.endsWith('.tmp') || name.endsWith('.part') || name.endsWith('.lock');
+      const maxAge = isTemp ? 2 * 3_600_000 : 24 * 3_600_000;
+      if (Date.now() - st.mtimeMs > maxAge) {
+        await fs.promises.rm(f, { recursive: true, force: true }).catch(() => {});
+      }
     }
   } catch {
     // no cache yet
@@ -1717,13 +1851,8 @@ async function evalSlot(slot, n) {
       let closingOutcome = null;
       try {
         if (sess.archive) {
-          const gzip = await evalArchive(sess.archive.sha256);
           // a fresh copy for this session, read-only: nothing one session leaves reaches the next
-          for (const e of archiveEntries(gzip, sess.archive.sha256)) {
-            const abs = path.join(cwd, e.path);
-            fs.mkdirSync(path.dirname(abs), { recursive: true });
-            fs.writeFileSync(abs, e.data, { mode: 0o444 });
-          }
+          await materializeArchive(sess.archive.sha256, cwd);
         }
         const catalog = codexCatalog(EVAL_FAMILIES.codex(), sess.agent.model);
         const pinned = pinnedCatalog(catalog);
@@ -1782,7 +1911,7 @@ async function evalSlot(slot, n) {
         setupError = err instanceof Error ? err.message : String(err);
       } finally {
         clearInterval(renewTimer);
-        fs.rmSync(dir, { recursive: true, force: true });
+        await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
         // a saved session leaves nothing in this machine's Codex home
         if (sess.closing && thread && THREAD_ID_RE.test(thread)) await run(EVAL_FAMILIES.codex(), ['delete', '--force', thread], '', os.tmpdir(), 30_000).catch(() => {});
       }
@@ -1863,7 +1992,7 @@ if (llmSlots && kindsNow().length === 0) log('nothing to take here — check --k
 if (hasEmbedSlots && !work?.kinds?.embed) log('embed: not offered to this token here — it needs the "embed" scope, and the workspace ingest.embedding "deferred"');
 if (sessionSlots.length && !work?.kinds?.session) log('research sessions: not offered to this token here — it needs the "research" scope, and the workspace server.remote.offer.session');
 if (evalSlots.length && !work?.kinds?.['eval-call']) log('evaluation work: not offered to this token here — it needs the "eval" scope, and server.remote.offer.eval');
-if (evalSlots.length) pruneEvalCache();
+if (evalSlots.length) void pruneEvalCache();
 await Promise.all([
   ...backends.flatMap((b) => Array.from({ length: b.slots }, (_, i) => (b.name === 'embed' ? embedSlot(b, i + 1) : slot(b, i + 1)))),
   ...sessionSlots.flatMap((s) => Array.from({ length: s.slots }, (_, i) => sessionSlot(s, i + 1))),

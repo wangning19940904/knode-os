@@ -109,6 +109,8 @@ export class OpenAiCompatibleBackend implements LlmBackend {
     }
     const body = await res.text();
     const json = JSON.parse(body) as unknown;
+    const errMsg = errorMessageFromBody(json);
+    if (errMsg) throw new Error(errMsg);
     reportUsage(opts, json, request, body);
     return textFromResponses(json);
   }
@@ -128,10 +130,26 @@ export class OpenAiCompatibleBackend implements LlmBackend {
       throw new Error(`chat request failed (${res.status}): ${body.slice(0, 300)}`);
     }
     const body = await res.text();
-    const json = JSON.parse(body) as { choices: { message: { content: string } }[] };
+    const json = JSON.parse(body) as { choices?: { message?: { content?: string } }[]; error?: unknown };
+    const errMsg = errorMessageFromBody(json);
+    if (errMsg) throw new Error(errMsg);
+    if (!Array.isArray(json.choices)) {
+      throw new Error(`chat response missing choices: ${body.slice(0, 300)}`);
+    }
     reportUsage(opts, json, request, body);
     return json.choices[0]?.message?.content ?? '';
   }
+}
+
+function errorMessageFromBody(json: unknown): string | null {
+  if (!json || typeof json !== 'object' || !('error' in json)) return null;
+  const err = (json as { error?: unknown }).error;
+  if (!err) return null;
+  if (typeof err === 'string') return err;
+  if (typeof err === 'object' && 'message' in err && typeof (err as { message?: unknown }).message === 'string') {
+    return (err as { message: string }).message;
+  }
+  return JSON.stringify(err).slice(0, 300);
 }
 
 /** Tell the caller what a call used: the endpoint's own count, and the bodies that went each way. */

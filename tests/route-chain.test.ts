@@ -111,3 +111,18 @@ describe('routing a long paste', () => {
     }
   });
 });
+
+describe('nested English multi-hop routing', () => {
+  it('routes deeply nested 3-4 hop English questions to multihop rather than aggregate or lookup', () => {
+    const cases = [
+      'Which county shares a border with the county where the most populous city in the state where WEKL operates is located?',
+      'What location borders the city founded by a former newspaper publisher selling supplies in the state where the valley girl accent originated?',
+      'How were the same people who the Somali Muslim Ajuran Empire declared independence from expelled from the natural boundary between Thailand and the country Setthathirath is a citizen of?',
+      "When was Burma's name changed to the country between the country that hosted the tournament and the country where A Don is from?",
+      'When did the team that John Surtees is a member of, the owner of Scion, and Nissan open US assembly plants?',
+    ];
+    for (const q of cases) {
+      expect(classifyQuestion(q).kind, q).toBe('multihop');
+    }
+  });
+});

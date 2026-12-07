@@ -1,8 +1,11 @@
 import path from 'node:path';
 import type { AppContext } from '../context.js';
 import { isGenericSelfReference } from '../graph/normalize.js';
+import { classifyQuestion, isChainQuestion } from '../search/route.js';
 import { search } from '../search/search.js';
+import { secondRound } from '../search/second.js';
 import { tableFactsForAsk } from '../search/table-facts.js';
+import { walkRelations } from '../search/walk.js';
 import { queryClaims } from '../store/claims.js';
 import { toVectorLiteral, VECTOR_TYPE } from '../store/db.js';
 import { NO_FILTER, NO_TEMPORAL, type ResolvedScopeFilter, type ResolvedTemporal } from '../store/resolver.js';
@@ -29,7 +32,16 @@ export interface PreflightHop2Path {
   chain: string;
   via: string;
   viaWikiPath: string | null;
+  targetWikiPath?: string | null;
   isBridge: boolean;
+}
+
+export interface PreflightWalkStep {
+  hop: number;
+  source: string;
+  type: string;
+  target: string;
+  path: string | null;
 }
 
 export interface PreflightCommunity {
@@ -60,6 +72,7 @@ export interface PreflightClaim {
   status: string;
   superseded: boolean;
   conflict?: boolean;
+  renameHistory?: boolean;
   sourcePath: string | null;
 }
 
@@ -75,6 +88,7 @@ export interface PreflightMap {
   entities: PreflightEntity[];
   relations: PreflightRelation[];
   hop2Paths?: PreflightHop2Path[];
+  walkSteps?: PreflightWalkStep[];
   communities?: PreflightCommunity[];
   corpusDocCount?: number;
   directories: PreflightDirectory[];
@@ -107,7 +121,11 @@ const DEFAULT_MAX_FILES = 10;
 const DEFAULT_MAX_CLAIMS = 8;
 const DEFAULT_MAX_TABLE_FACTS = 8;
 const DEFAULT_MAX_CHARS = 3600;
+const MULTIHOP_MAX_CHARS = 4400;
 const SEMANTIC_ENTITY_FLOOR = 0.62;
+const RENAME_HISTORY_RE =
+  /\b(?:renamed|formerly(?:\s+known\s+as)?|previously(?:\s+known\s+as)?|originally(?:\s+(?:called|named|known\s+as))?|rebranded|changed\s+(?:its|their)\s+name|known\s+as\s+.{1,40}\s+(?:until|before|from)|predecessor|succeeded\s+by)\b|更名为|改名为|原名|曾用名|前身为|此前名为|改为现名/i;
+const RENAME_ATTR_RE = /^(?:name|former_name|previous_name|alias|aliases|rename|identity|title|名称|原名|曾用名|更名)$/i;
 const HUB_MENTION_CAP = 500;
 const NON_TICKER_ACRONYMS = new Set([
   'USD', 'EUR', 'RMB', 'CNY', 'HKD', 'GBP', 'JPY', 'FY', 'Q1', 'Q2', 'Q3', 'Q4',
@@ -179,11 +197,12 @@ async function fetchSemanticEntities(
   question: string,
   existingIds: ReadonlySet<string>,
   limit: number,
+  queryVector?: number[],
 ): Promise<PackEntity[]> {
   if (limit <= 0) return [];
   if (ctx.config.embedding.provider === 'local' || ctx.embedder.model === 'local-hash-v1') return [];
   try {
-    const [vec] = await ctx.embedder.embed([question.slice(0, 500)]);
+    const vec = queryVector ?? (await ctx.embedder.embed([question.slice(0, 500)]))[0];
     if (!vec?.length) return [];
     const rows = await ctx.store
       .query<{
@@ -227,6 +246,65 @@ async function fetchSemanticEntities(
   }
 }
 
+async function fetchChunkSeedEntityIds(
+  ctx: AppContext,
+  chunkIds: readonly string[],
+  hitPaths: readonly string[],
+  existingIds: ReadonlySet<string>,
+  limit: number,
+): Promise<string[]> {
+  const out: string[] = [];
+  const picked = new Set<string>(existingIds);
+  if (limit <= 0) return out;
+
+  const wikiEntityPaths = hitPaths.filter((p) => p.startsWith('wiki/entities/')).slice(0, 6);
+  if (wikiEntityPaths.length > 0) {
+    const wikiRows = await ctx.store
+      .query<{ id: string; name: string; wiki_path: string }>(
+        `SELECT id, name, wiki_path
+           FROM entities
+          WHERE wiki_path = ANY($1::text[])
+            AND tx_to IS NULL
+            AND canonical_id IS NULL
+            AND type <> 'concept'`,
+        [wikiEntityPaths],
+      )
+      .catch(() => []);
+    const byPath = new Map(wikiRows.map((row) => [row.wiki_path, row]));
+    for (const p of wikiEntityPaths) {
+      const row = byPath.get(p);
+      if (!row || picked.has(row.id) || isGenericSelfReference(row.name)) continue;
+      picked.add(row.id);
+      out.push(row.id);
+      if (out.length >= limit) return out;
+    }
+  }
+
+  if (chunkIds.length > 0) {
+    const rows = await ctx.store
+      .query<{ id: string; name: string; mention_count: number; hits: number }>(
+        `SELECT e.id, e.name, e.mention_count, count(DISTINCT m.chunk_id)::int AS hits
+           FROM entity_mentions m
+           JOIN entities e ON e.id = m.entity_id AND e.tx_to IS NULL AND e.canonical_id IS NULL
+          WHERE m.chunk_id = ANY($1::text[])
+            AND e.type <> 'concept'
+            AND e.mention_count <= $2
+          GROUP BY e.id, e.name, e.mention_count
+          ORDER BY hits DESC, e.mention_count ASC
+          LIMIT $3`,
+        [chunkIds.slice(0, 8), HUB_MENTION_CAP, limit + picked.size + 4],
+      )
+      .catch(() => []);
+    for (const row of rows) {
+      if (picked.has(row.id) || isGenericSelfReference(row.name)) continue;
+      picked.add(row.id);
+      out.push(row.id);
+      if (out.length >= limit) break;
+    }
+  }
+  return out;
+}
+
 async function fetchEntityClaimCounts(ctx: AppContext, entityIds: string[]): Promise<Map<string, number>> {
   const counts = new Map<string, number>();
   if (!entityIds.length) return counts;
@@ -251,10 +329,12 @@ async function fetchGraphNeighborhood(
   question: string,
   entityIds: string[],
   limit: number,
+  opts: { isMultihop?: boolean } = {},
 ): Promise<GraphNeighborhood> {
   if (!entityIds.length || limit <= 0) return { relations: [], hop2Paths: [] };
   const terms = questionTermsForRanking(question);
   const seedSet = new Set(entityIds);
+  const perSeed = Math.max(12, Math.min(20, Math.ceil(Math.max(48, limit * 6) / Math.max(1, entityIds.length))));
   const rows = await ctx.store
     .query<{
       source_id: string;
@@ -269,17 +349,23 @@ async function fetchGraphNeighborhood(
       target_mentions: number;
       target_wiki: string | null;
     }>(
-      `SELECT r.source_id, es.name AS source_name, es.mention_count AS source_mentions, es.wiki_path AS source_wiki,
+      `SELECT DISTINCT ON (r.source_id, r.type, r.target_id)
+              r.source_id, es.name AS source_name, es.mention_count AS source_mentions, es.wiki_path AS source_wiki,
               r.type, r.description, r.weight,
               r.target_id, et.name AS target_name, et.mention_count AS target_mentions, et.wiki_path AS target_wiki
-       FROM relations r
+       FROM unnest($1::text[]) AS seed(entity_id)
+       CROSS JOIN LATERAL (
+         SELECT r.source_id, r.target_id, r.type, r.description, r.weight, r.created_at
+         FROM relations r
+         WHERE r.tx_to IS NULL AND r.type <> 'co_occurs'
+           AND (r.source_id = seed.entity_id OR r.target_id = seed.entity_id)
+         ORDER BY r.weight DESC NULLS LAST, r.created_at DESC NULLS LAST
+         LIMIT $2
+       ) r
        JOIN entities es ON es.id = r.source_id AND es.tx_to IS NULL
        JOIN entities et ON et.id = r.target_id AND et.tx_to IS NULL
-       WHERE r.tx_to IS NULL AND r.type <> 'co_occurs'
-         AND (r.source_id = ANY($1::text[]) OR r.target_id = ANY($1::text[]))
-       ORDER BY r.weight DESC NULLS LAST, r.created_at DESC NULLS LAST
-       LIMIT $2`,
-      [entityIds, Math.max(48, limit * 6)],
+       ORDER BY r.source_id, r.type, r.target_id, r.weight DESC NULLS LAST`,
+      [entityIds, perSeed],
     )
     .catch(() => []);
 
@@ -300,12 +386,19 @@ async function fetchGraphNeighborhood(
   const seen = new Set<string>();
   const relations: PreflightRelation[] = [];
   const hop1Anchor = new Map<string, { viaName: string; viaWiki: string | null; firstEdge: string; seedId: string; score: number }>();
+  const perSeedRelations = new Map<string, number>();
+  const seedQuota = Math.max(1, Math.min(2, Math.floor(limit / Math.max(1, seedSet.size))));
 
+  // Pass 1: give every seed entity fair representation before global top-up so high-degree hubs cannot starve smaller seeds.
   for (const { row, score } of scored) {
+    const ownerSeeds: string[] = [];
+    if (seedSet.has(row.source_id)) ownerSeeds.push(row.source_id);
+    if (seedSet.has(row.target_id)) ownerSeeds.push(row.target_id);
     const key = `${row.source_name}|${row.type}|${row.target_name}`;
-    if (!seen.has(key) && relations.length < limit) {
+    if (!seen.has(key) && relations.length < limit && ownerSeeds.some((sid) => (perSeedRelations.get(sid) ?? 0) < seedQuota)) {
       seen.add(key);
       relations.push({ source: row.source_name, type: row.type, target: row.target_name });
+      for (const sid of ownerSeeds) perSeedRelations.set(sid, (perSeedRelations.get(sid) ?? 0) + 1);
     }
     const srcIsSeed = seedSet.has(row.source_id);
     const dstIsSeed = seedSet.has(row.target_id);
@@ -323,39 +416,71 @@ async function fetchGraphNeighborhood(
       }
     }
   }
+  // Pass 2: fill any remaining relation slots by global relevance score.
+  for (const { row } of scored) {
+    if (relations.length >= limit) break;
+    const key = `${row.source_name}|${row.type}|${row.target_name}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    relations.push({ source: row.source_name, type: row.type, target: row.target_name });
+  }
 
-  const hop1Ids = [...hop1Anchor.entries()]
-    .sort((left, right) => right[1].score - left[1].score)
-    .slice(0, 6)
-    .map(([id]) => id);
+  const maxHop1 = opts.isMultihop ? 8 : 6;
+  const sortedHop1 = [...hop1Anchor.entries()].sort((left, right) => right[1].score - left[1].score);
+  const hop1Ids: string[] = [];
+  const hop1Picked = new Set<string>();
+  const hop1SeedCovered = new Set<string>();
+  for (const [id, meta] of sortedHop1) {
+    if (hop1Ids.length >= maxHop1) break;
+    if (hop1SeedCovered.has(meta.seedId)) continue;
+    hop1SeedCovered.add(meta.seedId);
+    hop1Picked.add(id);
+    hop1Ids.push(id);
+  }
+  for (const [id] of sortedHop1) {
+    if (hop1Ids.length >= maxHop1) break;
+    if (hop1Picked.has(id)) continue;
+    hop1Picked.add(id);
+    hop1Ids.push(id);
+  }
   const hop2Paths: PreflightHop2Path[] = [];
   if (hop1Ids.length > 0) {
     const hop2Rows = await ctx.store
       .query<{
         source_id: string;
         source_name: string;
+        source_wiki: string | null;
         target_id: string;
         target_name: string;
+        target_wiki: string | null;
         type: string;
         description: string | null;
         other_mentions: number;
       }>(
-        `SELECT r.source_id, es.name AS source_name, r.target_id, et.name AS target_name,
+        `SELECT DISTINCT ON (r.source_id, r.type, r.target_id)
+                r.source_id, es.name AS source_name, es.wiki_path AS source_wiki,
+                r.target_id, et.name AS target_name, et.wiki_path AS target_wiki,
                 r.type, r.description,
-                CASE WHEN r.source_id = ANY($1::text[]) THEN et.mention_count ELSE es.mention_count END AS other_mentions
-         FROM relations r
+                CASE WHEN r.source_id = anchor.entity_id THEN et.mention_count ELSE es.mention_count END AS other_mentions
+         FROM unnest($1::text[]) AS anchor(entity_id)
+         CROSS JOIN LATERAL (
+           SELECT r.source_id, r.target_id, r.type, r.description, r.weight, r.created_at
+           FROM relations r
+           WHERE r.tx_to IS NULL AND r.type <> 'co_occurs'
+             AND (r.source_id = anchor.entity_id OR r.target_id = anchor.entity_id)
+           ORDER BY r.weight DESC NULLS LAST, r.created_at DESC NULLS LAST
+           LIMIT 12
+         ) r
          JOIN entities es ON es.id = r.source_id AND es.tx_to IS NULL
          JOIN entities et ON et.id = r.target_id AND et.tx_to IS NULL
-         WHERE r.tx_to IS NULL AND r.type <> 'co_occurs'
-           AND (r.source_id = ANY($1::text[]) OR r.target_id = ANY($1::text[]))
-         ORDER BY r.weight DESC NULLS LAST, r.created_at DESC NULLS LAST
-         LIMIT 48`,
+         ORDER BY r.source_id, r.type, r.target_id, r.weight DESC NULLS LAST`,
         [hop1Ids],
       )
       .catch(() => []);
 
     const hop2Candidates: (PreflightHop2Path & { score: number })[] = [];
     const seenChains = new Set<string>();
+    const allowChainContinuation = Boolean(opts.isMultihop || seedSet.size <= 2);
     for (const row of hop2Rows) {
       if (isGenericSelfReference(row.source_name) || isGenericSelfReference(row.target_name)) continue;
       const viaId = hop1Anchor.has(row.source_id) ? row.source_id : hop1Anchor.has(row.target_id) ? row.target_id : null;
@@ -369,18 +494,22 @@ async function fetchGraphNeighborhood(
       if (seenChains.has(chain)) continue;
       seenChains.add(chain);
       const overlap = claimRelevance(`${secondEdge} ${row.description ?? ''}`, terms);
-      if (!isBridge && overlap === 0) continue;
-      const spec = 1 / Math.log2(Math.max(2, (Number(row.other_mentions) || 0) + 2));
+      const otherMentions = Number(row.other_mentions) || 0;
+      if (!isBridge && overlap === 0 && (!allowChainContinuation || otherMentions > HUB_MENTION_CAP)) continue;
+      const spec = 1 / Math.log2(Math.max(2, otherMentions + 2));
+      const targetWikiPath = viaId === row.source_id ? row.target_wiki : row.source_wiki;
       hop2Candidates.push({
         chain,
         via: anchor.viaName,
         viaWikiPath: anchor.viaWiki,
+        ...(targetWikiPath ? { targetWikiPath } : {}),
         isBridge,
-        score: (isBridge ? 5 : 0) + overlap * 2 + spec,
+        score: (isBridge ? 5 : 0) + overlap * 2 + spec + anchor.score * 0.25,
       });
     }
     hop2Candidates.sort((left, right) => right.score - left.score);
-    for (const cand of hop2Candidates.slice(0, 4)) {
+    const maxHop2 = opts.isMultihop ? 6 : 4;
+    for (const cand of hop2Candidates.slice(0, maxHop2)) {
       const { score: _s, ...clean } = cand;
       hop2Paths.push(clean);
     }
@@ -447,6 +576,38 @@ function claimDateOf(row: FastClaimRow): string | null {
   const effective = toDateString(row.effective_at);
   if (effective && row.date_source === 'stated') return effective;
   return toDateString(row.observed_at) ?? effective ?? null;
+}
+
+function isRenameHistoryClaim(statement: string, attribute: string | null, hasTemporalBounds: boolean): boolean {
+  if (RENAME_HISTORY_RE.test(statement)) return true;
+  if (attribute && RENAME_ATTR_RE.test(attribute.trim()) && hasTemporalBounds) return true;
+  return false;
+}
+
+function normalizeDocLabel(text: string): string {
+  return text
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[_-]+/g, ' ')
+    .replace(/[^a-z0-9\u4e00-\u9fff\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isPrimaryEntityDoc(filePath: string, title: string | null, entities: readonly PackEntity[]): boolean {
+  const baseNorm = normalizeDocLabel(path.posix.basename(filePath, path.posix.extname(filePath)));
+  const titleNorm = title ? normalizeDocLabel(title) : '';
+  for (const entity of entities) {
+    if (entity.type === 'concept' || entity.type === 'other') continue;
+    const names = [entity.name, ...entity.aliases.slice(0, 4)];
+    for (const rawName of names) {
+      const norm = normalizeDocLabel(rawName);
+      if (norm.length < 3) continue;
+      if (baseNorm === norm || titleNorm === norm) return true;
+      if (titleNorm.startsWith(`${norm} `) || titleNorm.startsWith(`${norm}:`)) return true;
+    }
+  }
+  return false;
 }
 
 function isUnboundedLive(temporal: ResolvedTemporal, filter: ResolvedScopeFilter): boolean {
@@ -532,6 +693,11 @@ async function fetchRelevantClaims(
         Boolean(row.attribute) &&
         Boolean(entity && entity.type !== 'concept' && entity.type !== 'other') &&
         (activeAttrStatements.get(`${row.subject_id}|${row.attribute!.toLowerCase()}`)?.size ?? 0) > 1;
+      const renameHistory = isRenameHistoryClaim(
+        row.statement,
+        row.attribute,
+        Boolean(row.superseded_by || row.valid_to || row.valid_from),
+      );
       collected.push({
         subject: row.subject,
         statement: row.statement,
@@ -541,8 +707,9 @@ async function fetchRelevantClaims(
         status: row.status,
         superseded: Boolean(row.superseded_by),
         ...(hasConflict ? { conflict: true } : {}),
+        ...(renameHistory ? { renameHistory: true } : {}),
         sourcePath: row.source_path,
-        specificity: entitySpecificity + coMentionBonus * 0.5 + (hasConflict ? 0.3 : 0),
+        specificity: entitySpecificity + coMentionBonus * 0.5 + (hasConflict ? 0.3 : 0) + (renameHistory ? 0.65 : 0),
       });
     }
   } else {
@@ -562,6 +729,11 @@ async function fetchRelevantClaims(
         seenIds.add(claim.id);
         const lowered = claim.statement.toLowerCase();
         const coMentionBonus = specificNames.filter((name) => name.length >= 2 && lowered.includes(name)).length;
+        const renameHistory = isRenameHistoryClaim(
+          claim.statement,
+          null,
+          Boolean(claim.superseded || claim.validTo || claim.validFrom),
+        );
         collected.push({
           subject: claim.subject,
           statement: claim.statement,
@@ -570,8 +742,9 @@ async function fetchRelevantClaims(
           validTo: toDateString(claim.validTo),
           status: claim.status,
           superseded: claim.superseded,
+          ...(renameHistory ? { renameHistory: true } : {}),
           sourcePath: claim.sourcePath,
-          specificity: entitySpecificity + coMentionBonus * 0.5,
+          specificity: entitySpecificity + coMentionBonus * 0.5 + (renameHistory ? 0.65 : 0),
         });
       }
     }
@@ -621,6 +794,17 @@ export async function buildPreflightMap(
   const filter = opts.filter ?? NO_FILTER;
   const explicitCodes = extractExplicitSubjectCodes(question);
   const entityLookupLimit = explicitCodes.length > 0 ? Math.max(maxEntities, Math.min(24, explicitCodes.length + 4)) : maxEntities;
+  const routed = classifyQuestion(question);
+  const isMultihop = routed.kind === 'multihop' || isChainQuestion(question);
+
+  let queryVector: number[] | undefined;
+  if (ctx.config.embedding.provider !== 'local' && ctx.embedder.model !== 'local-hash-v1') {
+    try {
+      queryVector = (await ctx.embedder.embed([question.slice(0, 500)]))[0];
+    } catch {
+      queryVector = undefined;
+    }
+  }
 
   const [rawMatchedEntities, searchHits] = await Promise.all([
     matchEntities(ctx, question, entityLookupLimit, { temporal, filter }).catch(() => [] as PackEntity[]),
@@ -631,6 +815,7 @@ export async function buildPreflightMap(
       sag: ctx.config.retrieval.sag,
       asOf: temporal.txTime ?? undefined,
       filter,
+      queryVector,
       track: false,
     }).catch(() => []),
   ]);
@@ -640,7 +825,7 @@ export async function buildPreflightMap(
   const matchedEntities = rawMatchedEntities.filter((entity) => !isGenericSelfReference(entity.name));
   if (matchedEntities.length < 3 && explicitCodes.length === 0) {
     const existingIds = new Set(matchedEntities.map((entity) => entity.id));
-    const semanticHits = await fetchSemanticEntities(ctx, question, existingIds, Math.min(3, maxEntities - matchedEntities.length));
+    const semanticHits = await fetchSemanticEntities(ctx, question, existingIds, Math.min(3, maxEntities - matchedEntities.length), queryVector);
     matchedEntities.push(...semanticHits);
   }
 
@@ -665,12 +850,41 @@ export async function buildPreflightMap(
   }
   const hitPaths = [...new Set(searchHits.map((hit) => hit.path))];
 
+  let walkSeeds = displayEntityIds;
+  if (isMultihop && walkSeeds.length === 0 && searchHits.length > 0) {
+    const chunkSeeds = await fetchChunkSeedEntityIds(
+      ctx,
+      searchHits.map((h) => h.chunkId),
+      hitPaths,
+      new Set(walkSeeds),
+      3,
+    );
+    if (chunkSeeds.length > 0) walkSeeds = [...walkSeeds, ...chunkSeeds];
+  }
+
   const claimCounts = await fetchEntityClaimCounts(ctx, displayEntityIds);
-  const [graphBundle, claimBundle, tableBundle, globalContext] = await Promise.all([
-    fetchGraphNeighborhood(ctx, question, displayEntityIds, maxRelations),
+  const [graphBundle, claimBundle, tableBundle, globalContext, walkBundle, secondBundle] = await Promise.all([
+    fetchGraphNeighborhood(ctx, question, walkSeeds, maxRelations, { isMultihop }),
     fetchRelevantClaims(ctx, question, displayEntities, maxClaims, temporal, filter, claimCounts),
     tableFactsForAsk(ctx.store, question, subjects, { embedder: ctx.embedder, paths: hitPaths }).catch(() => null),
     fetchGlobalContext(ctx, question, displayEntities.map((e) => e.name)),
+    isMultihop && walkSeeds.length > 0
+      ? walkRelations(ctx.store, question, walkSeeds, {
+          maxHops: 4,
+          queryVector,
+          model: ctx.embedder.model,
+        }).catch(() => null)
+      : Promise.resolve(null),
+    isMultihop && searchHits.length > 0
+      ? secondRound(ctx.store, question, {
+          named: walkSeeds,
+          contexts: searchHits,
+          facts: [],
+          chain: true,
+          queryVector,
+          model: ctx.embedder.model,
+        }).catch(() => null)
+      : Promise.resolve(null),
   ]);
 
   const entities: PreflightEntity[] = displayEntities.map((entity) => ({
@@ -685,20 +899,74 @@ export async function buildPreflightMap(
 
   const dirCounts = new Map<string, number>();
   const fileMap = new Map<string, PreflightFile>();
-  for (const hit of searchHits) {
+  const bridgeDocs: { hit: (typeof searchHits)[number]; label: string }[] = [];
+  if (walkBundle?.bridges?.length) {
+    for (const b of walkBundle.bridges) bridgeDocs.push({ hit: b, label: 'bridge' });
+  }
+  if (secondBundle?.chunks?.length) {
+    for (const c of secondBundle.chunks) bridgeDocs.push({ hit: c, label: 'hop2' });
+  }
+  const primarySlots = bridgeDocs.length > 0 ? Math.max(4, maxFiles - Math.min(4, bridgeDocs.length)) : maxFiles;
+  const rankedSearchHits = [...searchHits].sort((left, right) => {
+    const leftPrimary = isPrimaryEntityDoc(left.path, left.title, displayEntities) ? 1 : 0;
+    const rightPrimary = isPrimaryEntityDoc(right.path, right.title, displayEntities) ? 1 : 0;
+    if (rightPrimary !== leftPrimary) return rightPrimary - leftPrimary;
+    return right.score - left.score;
+  });
+  for (const hit of rankedSearchHits) {
     const dir = parentDirOf(hit.path);
     dirCounts.set(dir, (dirCounts.get(dir) ?? 0) + 1);
-    if (!fileMap.has(hit.path) && fileMap.size < maxFiles) {
+    if (!fileMap.has(hit.path) && fileMap.size < primarySlots) {
+      const primary = isPrimaryEntityDoc(hit.path, hit.title, displayEntities);
+      const baseChannels = channelLabels(hit.signals);
       fileMap.set(hit.path, {
         path: hit.path,
         title: hit.title,
         score: Number(hit.score.toFixed(4)),
-        channels: channelLabels(hit.signals),
+        channels: primary ? ['primary', ...baseChannels.filter((c) => c !== 'primary')] : baseChannels,
         docDate: hit.docDate ?? null,
         snippet: compactSnippet(hit.content, 95),
       });
     }
   }
+  for (const { hit, label } of bridgeDocs) {
+    if (fileMap.size >= maxFiles) break;
+    const dir = parentDirOf(hit.path);
+    dirCounts.set(dir, (dirCounts.get(dir) ?? 0) + 1);
+    if (!fileMap.has(hit.path)) {
+      fileMap.set(hit.path, {
+        path: hit.path,
+        title: hit.title,
+        score: Number((hit.score || 0).toFixed(4)),
+        channels: [label, ...channelLabels(hit.signals).filter((c) => c !== 'hybrid')],
+        docDate: hit.docDate ?? null,
+        snippet: compactSnippet(hit.content, 95),
+      });
+    }
+  }
+  for (const hit of rankedSearchHits) {
+    if (fileMap.size >= maxFiles) break;
+    if (!fileMap.has(hit.path)) {
+      const primary = isPrimaryEntityDoc(hit.path, hit.title, displayEntities);
+      const baseChannels = channelLabels(hit.signals);
+      fileMap.set(hit.path, {
+        path: hit.path,
+        title: hit.title,
+        score: Number(hit.score.toFixed(4)),
+        channels: primary ? ['primary', ...baseChannels.filter((c) => c !== 'primary')] : baseChannels,
+        docDate: hit.docDate ?? null,
+        snippet: compactSnippet(hit.content, 95),
+      });
+    }
+  }
+
+  const walkSteps: PreflightWalkStep[] = (walkBundle?.steps ?? []).slice(0, 8).map((step) => ({
+    hop: step.hop,
+    source: step.source,
+    type: step.type,
+    target: step.target,
+    path: step.path,
+  }));
 
   const directories: PreflightDirectory[] = [...dirCounts.entries()]
     .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
@@ -727,6 +995,7 @@ export async function buildPreflightMap(
     entities,
     relations: graphBundle.relations,
     ...(graphBundle.hop2Paths.length ? { hop2Paths: graphBundle.hop2Paths } : {}),
+    ...(walkSteps.length ? { walkSteps } : {}),
     ...(globalContext?.communities.length ? { communities: globalContext.communities } : {}),
     ...(globalContext?.corpusDocCount ? { corpusDocCount: globalContext.corpusDocCount } : {}),
     directories,
@@ -755,17 +1024,22 @@ function trimSection(lines: string[], budget: number): string[] {
 
 /** Render a PreflightMap as a compact, char-bounded Markdown guide for Turn 0 prompt injection. */
 export function formatPreflightMap(map: PreflightMap, maxChars = DEFAULT_MAX_CHARS): string {
+  const effectiveMaxChars =
+    maxChars === DEFAULT_MAX_CHARS && ((map.walkSteps?.length ?? 0) > 0 || (map.hop2Paths?.length ?? 0) > 0)
+      ? MULTIHOP_MAX_CHARS
+      : maxChars;
   const hasContent =
     map.entities.length > 0 ||
     map.files.length > 0 ||
     map.claims.length > 0 ||
     map.tableFacts.length > 0 ||
+    (map.walkSteps?.length ?? 0) > 0 ||
     (map.communities?.length ?? 0) > 0;
   if (!hasContent) return '';
 
   const header: string[] = [
     '## Preflight Knowledge Map (starting index only — not exhaustive)',
-    'Treat these hits as starting leads, NOT an exhaustive or guaranteed-exact match. A look-alike event, entity, or period can rank #1 — check titles and `rg` the candidate directory before concluding from a single top file. For rankings, counts, multi-company aggregates, timelines, or absence checks, never stop on partial table/claim hits; verify missing subjects and periods in `raw/docs/` with `rg` or `knode_table`/`knode_claims`/`knode_query`.',
+    'Treat these hits as starting leads (Hop 1–2), NOT an exhaustive or guaranteed-exact match; a look-alike event, entity, or period can rank #1. Primary-entity rule: for an entity\'s exact measurements, dates, exclusions, or rankings, read its `[primary]` document or authoritative table rather than trusting a passing/approximate mention in another article. Rename/history check: when `(RENAME/HISTORY)` claims or `wiki/entities/` show a name change, verify whether an event occurred under the asked name or a predecessor. For multi-entity fan-out (>=3 entities), rankings, counts, or timelines, start with one `knode_query` / `knode_table` / `knode_claims` call to fetch the batch, then use remaining budget to verify ranking criteria and missing subjects in `raw/docs/`. For multi-hop chains, follow intermediate entities via `knode_resolve` / `knode_graph_search` / `knode_search` (mode="sag") whenever `rg` misses — do not decline while step budget remains. When the asked person/entity has no record, state plainly in `Final answer:` that it is not recorded without volunteering a substitute entity\'s answer.',
   ];
   if (map.corpusDocCount && map.corpusDocCount > 0) {
     header.push(`_Corpus size: ${map.corpusDocCount} indexed documents. For global counts/lists/absences, use \`knode_query\` / \`knode_claims\` / \`knode_table\` or full-directory \`rg\` rather than only the top files below._`);
@@ -797,10 +1071,20 @@ export function formatPreflightMap(map: PreflightMap, maxChars = DEFAULT_MAX_CHA
     const sec: string[] = ['', '**Graph Bridges & 2-Hop Leads**'];
     for (const hop of map.hop2Paths) {
       const tag = hop.isBridge ? '[bridge] ' : '';
-      const wiki = hop.viaWikiPath ? ` (\`${hop.viaWikiPath}\`)` : '';
+      const wikis = [hop.viaWikiPath, hop.targetWikiPath].filter((w): w is string => Boolean(w));
+      const wiki = wikis.length ? ` (${wikis.map((w) => `\`${w}\``).join(' -> ')})` : '';
       sec.push(`- ${tag}${hop.chain}${wiki}`);
     }
-    sections.push({ key: 'hop2', priority: 2, budget: 480, lines: sec });
+    sections.push({ key: 'hop2', priority: 2, budget: 560, lines: sec });
+  }
+
+  if (map.walkSteps && map.walkSteps.length > 0) {
+    const sec: string[] = ['', '**Multi-Hop Chain Leads**'];
+    for (const step of map.walkSteps) {
+      const src = step.path ? ` (\`${step.path}\`)` : '';
+      sec.push(`- [hop ${step.hop}] ${step.source} --${step.type}--> ${step.target}${src}`);
+    }
+    sections.push({ key: 'walk', priority: 1, budget: 620, lines: sec });
   }
 
   if (map.communities && map.communities.length > 0) {
@@ -856,6 +1140,7 @@ export function formatPreflightMap(map: PreflightMap, maxChars = DEFAULT_MAX_CHA
       const datePart = dateLabel ? `[${dateLabel}] ` : '';
       const flags = [
         claim.conflict ? 'CONFLICT' : '',
+        claim.renameHistory ? 'RENAME/HISTORY' : '',
         claim.superseded ? 'superseded' : '',
         claim.status !== 'fact' ? claim.status : '',
       ]
@@ -869,17 +1154,17 @@ export function formatPreflightMap(map: PreflightMap, maxChars = DEFAULT_MAX_CHA
   }
 
   const full = [...header, ...sections.flatMap((s) => s.lines)].join('\n');
-  if (full.length <= maxChars) return full;
+  if (full.length <= effectiveMaxChars) return full;
 
-  if (maxChars >= 1200) {
-    const scale = Math.max(0.5, (maxChars - header.join('\n').length) / 3600);
+  if (effectiveMaxChars >= 1200) {
+    const scale = Math.max(0.5, (effectiveMaxChars - header.join('\n').length) / 3600);
     const bounded = [
       ...header,
       ...sections.flatMap((sec) => trimSection(sec.lines, Math.max(220, Math.floor(sec.budget * scale)))),
     ].join('\n');
-    if (bounded.length <= maxChars) return bounded;
-    return `${bounded.slice(0, maxChars - 24).trimEnd()}\n… (map truncated)`;
+    if (bounded.length <= effectiveMaxChars) return bounded;
+    return `${bounded.slice(0, effectiveMaxChars - 24).trimEnd()}\n… (map truncated)`;
   }
 
-  return `${full.slice(0, maxChars - 24).trimEnd()}\n… (map truncated)`;
+  return `${full.slice(0, effectiveMaxChars - 24).trimEnd()}\n… (map truncated)`;
 }

@@ -16,6 +16,7 @@ const OUTPUT_RULES = `Rules:
 
 const SET_RULES = `Rules:
 - Base every item on the available knowledge and cite the documents behind it.
+- Keep each item's "label" self-contained: when the question asks for multiple attributes per item (e.g., entity + discoverer/year/country/value), include every requested attribute inside "label" itself rather than leaving details only in the prose above.
 - End with a JSON object on its own lines: {"items":[{"label":"<item>","confidence":<0-1>,"evidence":["<path>", …]}, …]} — at most 10 items, most important first.`;
 
 const LABEL_RULES = (choices?: string[]) => `Rules:
@@ -45,7 +46,7 @@ const LIST_RULES = (task: Task) => {
     : '{"items":[{"label":"<item>","confidence":<0-1>,"evidence":["<path>", …]}, …]}';
   return `Rules:
 - Base every item on the available knowledge and cite the documents behind it by their paths.
-- Items: ${what}. Keep each label short and specific (names, numbers and dates as the documents give them).
+- Items: ${what}. Keep each label self-contained, short and specific (names, numbers and dates as the documents give them): when the question asks for multiple attributes per item (e.g., entity + discoverer/year/country/value), include every requested attribute inside "label" itself rather than leaving details only in the prose above.
 - End with a JSON object on its own lines: ${shape} — at most ${n} items.`;
 };
 

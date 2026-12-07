@@ -1,7 +1,7 @@
 import { defaultAskRouterConfig, KnodeConfig } from '../config.js';
 import { EmbeddingProvider } from '../ingest/embeddings.js';
 import { LlmClient } from '../llm/client.js';
-import { Store } from '../store/db.js';
+import { Store, toVectorLiteral, VECTOR_TYPE } from '../store/db.js';
 import { ClaimItem, SearchResult } from '../types.js';
 import { graphSearch } from '../graph/query.js';
 import { EXCERPT_CHARS, excerptsForQuestion, isListQuestion } from './excerpts.js';
@@ -407,6 +407,54 @@ async function enumeratedAnswer(env: RouteEnv): Promise<AskResult | null> {
 
 /** Entities the walk reached that a chain's computed set may be scoped to, at most. */
 const CHAIN_SET_SCOPES = 8;
+const MULTIHOP_FALLBACK_SEED_MENTION_CAP = 500;
+
+async function fallbackMultihopSeeds(
+  store: Store,
+  retrieved: readonly SearchResult[],
+  queryVector: number[] | undefined,
+  model: string | undefined,
+  limit = 4,
+): Promise<string[]> {
+  const seeds = new Set<string>();
+  if (queryVector?.length && model) {
+    const semRows = await store
+      .query<{ id: string; sim: number }>(
+        `SELECT e.id, (1 - (ee.embedding <=> $1::${VECTOR_TYPE}))::float AS sim
+           FROM entity_embeddings ee
+           JOIN entities e ON e.id = ee.entity_id AND e.tx_to IS NULL AND e.canonical_id IS NULL
+          WHERE ee.model = $2 AND e.type <> 'concept'
+          ORDER BY ee.embedding <=> $1::${VECTOR_TYPE}
+          LIMIT $3`,
+        [toVectorLiteral(queryVector), model, limit],
+      )
+      .catch(() => [] as { id: string; sim: number }[]);
+    for (const row of semRows) {
+      if (row.sim >= 0.58) seeds.add(row.id);
+    }
+  }
+  if (seeds.size < limit && retrieved.length > 0) {
+    const chunkRows = await store
+      .query<{ id: string }>(
+        `SELECT e.id
+           FROM entity_mentions m
+           JOIN entities e ON e.id = m.entity_id AND e.tx_to IS NULL AND e.canonical_id IS NULL
+          WHERE m.chunk_id = ANY($1::text[])
+            AND e.type <> 'concept'
+            AND e.mention_count <= $2
+          GROUP BY e.id, e.mention_count
+          ORDER BY count(DISTINCT m.chunk_id) DESC, e.mention_count ASC
+          LIMIT $3`,
+        [retrieved.slice(0, 6).map((c) => c.chunkId), MULTIHOP_FALLBACK_SEED_MENTION_CAP, limit],
+      )
+      .catch(() => [] as { id: string }[]);
+    for (const row of chunkRows) {
+      seeds.add(row.id);
+      if (seeds.size >= limit) break;
+    }
+  }
+  return [...seeds].slice(0, limit);
+}
 
 /**
  * Multi-hop: SAG search, and a bounded walk over the named entities' relations with the passages stating each
@@ -422,9 +470,11 @@ async function multihopAnswer(env: RouteEnv): Promise<AskResult> {
   const asked = opts.mode ?? 'hybrid';
   const mode: SearchMode = asked === 'keyword' ? 'keyword' : queryVector ? 'sag' : 'hybrid';
   const chain = isChainQuestion(question);
-  const [retrieved, walk, graph, setFirst] = await Promise.all([
+  const [retrieved, initialWalk, graph, setFirst] = await Promise.all([
     search(store, embedder, question, { k, mode, heat: config.heat, sag: config.retrieval.sag, rerank: config.retrieval.rerank, queryVector, track: opts.track }),
-    walkRelations(store, question, named, { maxHops: router.maxHops, queryVector, model: embedder.model, now: opts.now }),
+    named.length > 0
+      ? walkRelations(store, question, named, { maxHops: router.maxHops, queryVector, model: embedder.model, now: opts.now })
+      : Promise.resolve(null),
     graphSearch(store, question, { depth: 2, chunkLimit: 4, heat: config.heat, track: opts.track }),
     // a walked question gets a computed set too, under the same switch, reference day and time budget as any other;
     // a chain's waits for the walk (below)
@@ -433,11 +483,18 @@ async function multihopAnswer(env: RouteEnv): Promise<AskResult> {
         ? computeSet(store, question, { kind: 'lookup', range: env.routed.range }, named, opts.now, router, env.spent)
         : Promise.resolve(null),
   ]);
+  let walkNamed = named;
+  let walk = initialWalk;
+  if (!walk) {
+    const fallbackSeeds = await fallbackMultihopSeeds(store, retrieved, queryVector, embedder.model);
+    walkNamed = fallbackSeeds;
+    walk = await walkRelations(store, question, fallbackSeeds, { maxHops: router.maxHops, queryVector, model: embedder.model, now: opts.now });
+  }
   // a chain ("平台组的INC-001是谁修复的？此人还修复过哪些事故？") asks for the set of what it finds, not of what it names
   // first: its set is computed over the entities the walk reached, and kept only when it is scoped to one of them
   let computed = setFirst;
   if (chain && !env.computed && (opts.computed ?? router.computedSets === true)) {
-    const found = walk.reached.filter((id) => !named.includes(id)).slice(0, CHAIN_SET_SCOPES);
+    const found = walk.reached.filter((id) => !walkNamed.includes(id)).slice(0, CHAIN_SET_SCOPES);
     const set = found.length ? await computeSet(store, question, { kind: 'lookup', range: env.routed.range }, found, opts.now, router, env.spent) : null;
     const names = set ? new Set((await store.query<{ name: string }>(`SELECT name FROM entities WHERE id = ANY($1::text[])`, [found])).map((r) => r.name)) : new Set<string>();
     computed = set && set.scope && names.has(set.scope) ? set : null;
@@ -445,17 +502,24 @@ async function multihopAnswer(env: RouteEnv): Promise<AskResult> {
   const seen = new Set(retrieved.map((r) => r.chunkId));
   // the passages that state the hops share the top of the context with the search: a chain's later hops are
   // rarely what a search of the whole question finds; the graph search's chunks come after both
-  const bridges = walk.bridges.filter((c) => !seen.has(c.chunkId));
-  for (const b of bridges) seen.add(b.chunkId);
+  const seenBridgeDocs = new Set(retrieved.map((r) => r.documentId));
+  const bridges: SearchResult[] = [];
+  for (const b of walk.bridges) {
+    if (seen.has(b.chunkId) || seenBridgeDocs.has(b.documentId)) continue;
+    seen.add(b.chunkId);
+    seenBridgeDocs.add(b.documentId);
+    bridges.push(b);
+  }
   const fromGraph = graph.chunks.filter((c) => !seen.has(c.chunkId));
   const half = Math.ceil(k / 2);
-  const found = [...retrieved.slice(0, half), ...bridges.slice(0, k - half), ...retrieved.slice(half), ...bridges.slice(k - half), ...fromGraph].slice(0, k + 4);
+  const bridgeLead = Math.max(k - half, Math.min(6, bridges.length));
+  const found = [...retrieved.slice(0, half), ...bridges.slice(0, bridgeLead), ...retrieved.slice(half), ...bridges.slice(bridgeLead), ...fromGraph].slice(0, k + 8);
   const list = isListQuestion(question);
   const excerptBudget = list ? (opts.excerpts ?? EXCERPT_CHARS) : 0;
   const [ranked, excerpts]: [QuestionFact[], SearchResult[]] = await Promise.all([
-    factsForQuestion(store, question, found, { limit: opts.facts, queryVector, model: embedder.model, named: [...named, ...walk.reached], list }),
+    factsForQuestion(store, question, found, { limit: opts.facts, queryVector, model: embedder.model, named: [...walkNamed, ...walk.reached], list }),
     excerptBudget > 0
-      ? namedSurface(store, named).then((s) => excerptsForQuestion(store, question, found, { budget: excerptBudget, names: s.names, namedDocs: s.docs }))
+      ? namedSurface(store, walkNamed).then((s) => excerptsForQuestion(store, question, found, { budget: excerptBudget, names: s.names, namedDocs: s.docs }))
       : Promise.resolve([]),
   ]);
   const contexts = [...found, ...excerpts];
