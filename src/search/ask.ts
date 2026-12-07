@@ -4,6 +4,7 @@ import { LlmClient } from '../llm/client.js';
 import { QUERY_ABSENCE_RULE, UNTRUSTED_DATA_GUARD } from '../llm/safety.js';
 import { corpusCoverageSummary, formatCoverageNote } from '../store/coverage.js';
 import { Store, toVectorLiteral, VECTOR_TYPE } from '../store/db.js';
+import { ResolvedScopeFilter } from '../store/resolver.js';
 import { ClaimItem, SearchResult } from '../types.js';
 import { graphSearch } from '../graph/query.js';
 import { EXCERPT_CHARS, excerptsForQuestion, isListQuestion } from './excerpts.js';
@@ -11,6 +12,7 @@ import { factsForQuestion, namedEntities, namedSurface, QuestionFact } from './f
 import { search, SearchMode } from './search.js';
 import { EnumeratedClaim, Enumeration, enumerateClaims, subjectTimelines, typesInQuestion } from './enumerate.js';
 import { asksForValue, metricTerms, rowExcerpts } from './rows.js';
+import { pathMatchesSources, resolveQuestionScopeFilter, stripScopePreamble } from './scope-prefix.js';
 import { namedSubjects, Subject, subjectPassages } from './subjects.js';
 import { ComputedSet, computeClaimSet, SET_BUDGET_MS } from './claimset.js';
 import { tableFactsForAsk } from './table-facts.js';
@@ -72,6 +74,8 @@ export interface AskRoute {
   methodHints?: number;
   /** For a timeline: the subjects' folded chronologies (claims matched, entries, entries listed, subjects whose entries were ranked to fit). */
   timeline?: { subjects: number; matched: number; entries: number; listed: number; ranked: number };
+  /** Explicit path prefixes automatically or explicitly applied to scope retrieval. */
+  scopePrefixes?: string[];
 }
 
 const ASK_SYSTEM = `You answer questions from a personal knowledge base. You are given retrieved context chunks, each tagged [n] with its path and, when known, its source's date — one marked "excerpt" holds only the lines of its document that name what the question asks about, one marked "widened" holds more of its document than the search returned (the parts are in document order; "[…]" marks a gap) — and optionally a "Known facts" list: claims extracted from the whole knowledge base, each tagged [n] too, with its date and the document it comes from. The facts reach documents the chunks do not; a question that asks for every case, a list or a history is answered from both.
@@ -237,30 +241,34 @@ export async function ask(
     subjects?: boolean;
     /** false: no lines naming the metric of a question asking for a value (search/rows.ts). */
     rows?: boolean;
+    /** Explicit scope filter (e.g. path prefixes); auto-resolved from question folder cues when omitted. */
+    filter?: ResolvedScopeFilter;
   } = {},
 ): Promise<AskResult> {
   const router = { ...defaultAskRouterConfig(), ...config.retrieval.router };
   const mode = opts.mode ?? 'hybrid';
+  const filter = await resolveQuestionScopeFilter(store, question, opts.filter);
+  const query = stripScopePreamble(question, filter);
   // embedded once, for the search and for ranking the facts; a provider that cannot serve it leaves both to their other signals
   let queryVector = opts.queryVector;
   if (!queryVector && mode !== 'keyword') {
     try {
-      queryVector = (await embedder.embed([question]))[0];
+      queryVector = (await embedder.embed([query]))[0];
     } catch {
       queryVector = undefined;
     }
   }
   const routed: QuestionRoute = opts.route && opts.route !== 'auto'
-    ? { kind: opts.route, range: questionRange(question), by: 'caller' }
-    : await routeQuestion(question, { classifier: router.classifier, llm });
+    ? { kind: opts.route, range: questionRange(query), by: 'caller' }
+    : await routeQuestion(query, { classifier: router.classifier, llm });
   // a set, a count or a value as of a date is computed from the claims, whichever route answers the rest
-  const [named, subjects] = await Promise.all([namedEntities(store, question), namedSubjects(store, question).catch(() => [] as Subject[])]);
+  const [named, subjects] = await Promise.all([namedEntities(store, query), namedSubjects(store, query).catch(() => [] as Subject[])]);
   const computing = opts.computed ?? router.computedSets === true;
   const spent: SpentBudget = {};
-  const computed = computing && (routed.kind === 'list' || routed.kind === 'aggregate' || routed.kind === 'lookup')
-    ? await computeSet(store, question, routed, named, opts.now, router, spent)
+  const computed = computing && !filter.sources?.length && (routed.kind === 'list' || routed.kind === 'aggregate' || routed.kind === 'lookup')
+    ? await computeSet(store, query, routed, named, opts.now, router, spent)
     : null;
-  const env: RouteEnv = { store, config, embedder, llm, question, opts, queryVector, router, routed, named, subjects, computed, spent };
+  const env: RouteEnv = { store, config, embedder, llm, question, query, filter, opts, queryVector, router, routed, named, subjects, computed, spent };
 
   if (routed.kind === 'list' || routed.kind === 'aggregate' || routed.kind === 'timeline') {
     const enumerated = await enumeratedAnswer(env);
@@ -277,7 +285,9 @@ interface RouteEnv {
   embedder: EmbeddingProvider;
   llm: LlmClient;
   question: string;
-  opts: { k?: number; mode?: SearchMode; facts?: number; excerpts?: number; track?: boolean; second?: boolean; computed?: boolean; now?: string; widen?: boolean; newest?: boolean; subjects?: boolean; rows?: boolean };
+  query: string;
+  filter: ResolvedScopeFilter;
+  opts: { k?: number; mode?: SearchMode; facts?: number; excerpts?: number; track?: boolean; second?: boolean; computed?: boolean; now?: string; widen?: boolean; newest?: boolean; subjects?: boolean; rows?: boolean; filter?: ResolvedScopeFilter };
   queryVector: number[] | undefined;
   router: ReturnType<typeof defaultAskRouterConfig>;
   routed: QuestionRoute;
@@ -291,32 +301,40 @@ interface RouteEnv {
   spent: SpentBudget;
 }
 
-const routeOf = (r: QuestionRoute, extra: Partial<AskRoute> = {}): AskRoute => ({ kind: r.kind, by: r.by, range: r.range, ...extra });
+const routeOf = (r: QuestionRoute, filter: ResolvedScopeFilter, extra: Partial<AskRoute> = {}): AskRoute => ({
+  kind: r.kind,
+  by: r.by,
+  range: r.range,
+  ...(filter.sources?.length ? { scopePrefixes: filter.sources } : {}),
+  ...extra,
+});
 
 /** The single-shot path: one search, a depth-2 graph search, ranked facts, excerpts for a list question. */
 async function lookupAnswer(env: RouteEnv): Promise<AskResult> {
-  const { store, config, embedder, question, opts, queryVector } = env;
+  const { store, config, embedder, query, filter, opts, queryVector } = env;
   const k = opts.k ?? 8;
   const mode = opts.mode ?? 'hybrid';
   const [retrieved, graph, named] = await Promise.all([
-    search(store, embedder, question, { k, mode, heat: config.heat, sag: config.retrieval.sag, rerank: config.retrieval.rerank, queryVector, track: opts.track }),
-    graphSearch(store, question, { depth: 2, chunkLimit: 4, heat: config.heat, track: opts.track }),
+    search(store, embedder, query, { k, mode, heat: config.heat, sag: config.retrieval.sag, rerank: config.retrieval.rerank, queryVector, track: opts.track, filter }),
+    graphSearch(store, query, { depth: 2, chunkLimit: 4, heat: config.heat, track: opts.track, filter }),
     Promise.resolve(env.named),
   ]);
   const seen = new Set(retrieved.map((r) => r.chunkId));
   const found = [...retrieved, ...graph.chunks.filter((c) => !seen.has(c.chunkId))].slice(0, k + 4);
   // a question asking for every case is answered from many documents: more kinds of fact, and the lines of
   // further documents that name what it asks about
-  const list = isListQuestion(question);
+  const list = isListQuestion(query);
   const excerptBudget = list ? (opts.excerpts ?? EXCERPT_CHARS) : 0;
   const [facts, excerpts]: [QuestionFact[], SearchResult[]] = await Promise.all([
-    factsForQuestion(store, question, found, { limit: opts.facts, queryVector, model: embedder.model, named, list }),
+    factsForQuestion(store, query, found, { limit: opts.facts, queryVector, model: embedder.model, named, list }),
     excerptBudget > 0
-      ? namedSurface(store, named).then((s) => excerptsForQuestion(store, question, found, { budget: excerptBudget, names: s.names, namedDocs: s.docs }))
+      ? namedSurface(store, named).then((s) => excerptsForQuestion(store, query, found, { budget: excerptBudget, names: s.names, namedDocs: s.docs }))
       : Promise.resolve([]),
   ]);
-  const contexts = [...found, ...excerpts];
-  return compose(env, contexts, [...facts, ...currentFacts(contexts, facts)], '', routeOf(env.routed));
+  const scopedExcerpts = filter.sources?.length ? excerpts.filter((c) => pathMatchesSources(c.path, filter.sources)) : excerpts;
+  const scopedFacts = filter.sources?.length ? facts.filter((f) => pathMatchesSources(f.path, filter.sources)) : facts;
+  const contexts = [...found, ...scopedExcerpts];
+  return compose(env, contexts, [...scopedFacts, ...currentFacts(contexts, scopedFacts)], '', routeOf(env.routed, filter));
 }
 
 /**
@@ -326,21 +344,21 @@ async function lookupAnswer(env: RouteEnv): Promise<AskResult> {
  * search and the excerpts. Null when nothing is enumerated.
  */
 async function enumeratedAnswer(env: RouteEnv): Promise<AskResult | null> {
-  const { store, config, embedder, question, opts, queryVector, router, routed, named } = env;
-  const types = await typesInQuestion(store, question);
+  const { store, config, embedder, query: qText, filter, opts, queryVector, router, routed, named } = env;
+  const types = await typesInQuestion(store, qText);
   if (named.length === 0 && types.length === 0) return null;
   const timeline = routed.kind === 'timeline';
   const limit = Math.max(1, router.enumerateLimit);
   // a timeline lists the subject's changes: a value restated in later reports is one fact with its dates, not a
   // fact per report, so the limit holds the history rather than its first weeks (graph/claim-timeline.ts)
   // a list or a count lists the claims matching the question best (in date order), not the first by date
-  const rank = timeline ? undefined : { question, queryVector, model: embedder.model };
+  const rank = timeline ? undefined : { question: qText, queryVector, model: embedder.model };
   const query = { entities: named, types, range: routed.range, includeSuperseded: timeline, order: 'timeline' as const, limit, fold: timeline, rank };
   // a timeline lists each named subject's folded chronology (knode_claims order=timeline), the subjects sharing the limit
   const subjectIds = env.subjects.filter((s) => !s.concept).map((s) => s.id);
   const [first, chronology] = await Promise.all([
     enumerateClaims(store, query),
-    timeline && subjectIds.length ? subjectTimelines(store, subjectIds, { range: routed.range, limit, question }).catch(() => null) : Promise.resolve(null),
+    timeline && subjectIds.length ? subjectTimelines(store, subjectIds, { range: routed.range, limit, question: qText }).catch(() => null) : Promise.resolve(null),
   ]);
   let enumeration = first;
   let usedTypes = types;
@@ -349,17 +367,24 @@ async function enumeratedAnswer(env: RouteEnv): Promise<AskResult | null> {
     enumeration = await enumerateClaims(store, { ...query, types: [] });
     usedTypes = [];
   }
-  const folded = chronology && chronology.claims.length > 0 ? chronology : null;
+  if (filter.sources?.length) {
+    const keptClaims = enumeration.claims.filter((c) => pathMatchesSources(c.path, filter.sources));
+    enumeration = { ...enumeration, claims: keptClaims, matched: keptClaims.length };
+  }
+  const scopedChronology = chronology && filter.sources?.length
+    ? { ...chronology, claims: chronology.claims.filter((c) => pathMatchesSources(c.path, filter.sources)) }
+    : chronology;
+  const folded = scopedChronology && scopedChronology.claims.length > 0 ? scopedChronology : null;
   if (enumeration.matched === 0 && !folded) return null;
 
   // the passages: a short search, not the top eight, and the lines of the named entities' other documents
   const k = Math.min(opts.k ?? 8, 4);
-  const retrieved = await search(store, embedder, question, { k, mode: opts.mode ?? 'hybrid', heat: config.heat, sag: config.retrieval.sag, rerank: config.retrieval.rerank, queryVector, track: opts.track });
+  const retrieved = await search(store, embedder, qText, { k, mode: opts.mode ?? 'hybrid', heat: config.heat, sag: config.retrieval.sag, rerank: config.retrieval.rerank, queryVector, track: opts.track, filter });
   const excerptBudget = opts.excerpts ?? EXCERPT_CHARS;
   const [ranked, excerpts]: [QuestionFact[], SearchResult[]] = await Promise.all([
-    factsForQuestion(store, question, retrieved, { limit, queryVector, model: embedder.model, named, list: true }),
+    factsForQuestion(store, qText, retrieved, { limit, queryVector, model: embedder.model, named, list: true }),
     excerptBudget > 0 && named.length > 0
-      ? namedSurface(store, named).then((s) => excerptsForQuestion(store, question, retrieved, { budget: excerptBudget, names: s.names, namedDocs: s.docs }))
+      ? namedSurface(store, named).then((s) => excerptsForQuestion(store, qText, retrieved, { budget: excerptBudget, names: s.names, namedDocs: s.docs }))
       : Promise.resolve([]),
   ]);
   const inRange = (f: { eventDate?: string | null; startDate: string | null }) => {
@@ -367,7 +392,8 @@ async function enumeratedAnswer(env: RouteEnv): Promise<AskResult | null> {
     if (!routed.range || !d) return true;
     return (!routed.range.from || d >= routed.range.from.slice(0, 10)) && (!routed.range.to || d <= routed.range.to.slice(0, 10));
   };
-  const relevant = ranked.filter(inRange);
+  const relevant = ranked.filter(inRange).filter((f) => !filter.sources?.length || pathMatchesSources(f.path, filter.sources));
+  const scopedExcerpts = filter.sources?.length ? excerpts.filter((c) => pathMatchesSources(c.path, filter.sources)) : excerpts;
   const listedClaims = folded ? folded.claims : enumeration.claims;
   const enumerated = new Set(listedClaims.map((c) => c.id));
 
@@ -397,15 +423,15 @@ async function enumeratedAnswer(env: RouteEnv): Promise<AskResult | null> {
   const byId = new Map<string, EnumeratedClaim>(listedClaims.map((c) => [c.id, c]));
   facts = facts.map((f) => byId.get(f.id) ?? f);
 
-  const contexts = [...retrieved, ...excerpts];
+  const contexts = [...retrieved, ...scopedExcerpts];
   const listed = facts.filter((f) => enumerated.has(f.id)).length;
   const heading = folded
     ? `Known facts (enumerated: the timeline of ${folded.subjects === 1 ? 'what the question names' : `the ${folded.subjects} things the question names`}, ${listed} of ${folded.entries} entries listed, from ${folded.matched} matching claims; a value restated in later reports is one entry${routed.range ? `, ${routed.range.text}` : ''})`
     : `Known facts (enumerated: ${listed} of ${enumeration.capped ? 'at least ' : ''}${enumeration.matched} matching claims listed${routed.range ? `, ${routed.range.text}` : ''})`;
   const counts = enumeration.matched > 0 ? renderCounts(enumeration, routed.kind) : '';
-  return compose(env, contexts, [...facts, ...currentFacts(contexts, facts)], counts, routeOf(routed, {
+  return compose(env, contexts, [...facts, ...currentFacts(contexts, facts)], counts, routeOf(routed, filter, {
     enumerated: { matched: enumeration.matched, listed, documents: enumeration.documents, capped: enumeration.capped, types: usedTypes, entities: named.length },
-    ...(chronology ? { timeline: { subjects: chronology.subjects, matched: chronology.matched, entries: chronology.entries, listed: folded ? listed : 0, ranked: chronology.ranked } } : {}),
+    ...(scopedChronology ? { timeline: { subjects: scopedChronology.subjects, matched: scopedChronology.matched, entries: scopedChronology.entries, listed: folded ? listed : 0, ranked: scopedChronology.ranked } } : {}),
   }), heading);
 }
 
@@ -467,24 +493,24 @@ async function fallbackMultihopSeeds(
  * being routed to it.
  */
 async function multihopAnswer(env: RouteEnv): Promise<AskResult> {
-  const { store, config, embedder, question, opts, queryVector, router, named } = env;
+  const { store, config, embedder, query, filter, opts, queryVector, router, named } = env;
   const k = opts.k ?? 8;
   // the SAG search needs the question's embedding: without one (the embedder down, or keyword asked for) the caller's
   // mode answers, whose hybrid search falls back to the keyword and graph channels as the lookup route's does
   const asked = opts.mode ?? 'hybrid';
   const mode: SearchMode = asked === 'keyword' ? 'keyword' : queryVector ? 'sag' : 'hybrid';
-  const chain = isChainQuestion(question);
+  const chain = isChainQuestion(query);
   const [retrieved, initialWalk, graph, setFirst] = await Promise.all([
-    search(store, embedder, question, { k, mode, heat: config.heat, sag: config.retrieval.sag, rerank: config.retrieval.rerank, queryVector, track: opts.track }),
+    search(store, embedder, query, { k, mode, heat: config.heat, sag: config.retrieval.sag, rerank: config.retrieval.rerank, queryVector, track: opts.track, filter }),
     named.length > 0
-      ? walkRelations(store, question, named, { maxHops: router.maxHops, queryVector, model: embedder.model, now: opts.now })
+      ? walkRelations(store, query, named, { maxHops: router.maxHops, queryVector, model: embedder.model, now: opts.now })
       : Promise.resolve(null),
-    graphSearch(store, question, { depth: 2, chunkLimit: 4, heat: config.heat, track: opts.track }),
+    graphSearch(store, query, { depth: 2, chunkLimit: 4, heat: config.heat, track: opts.track, filter }),
     // a walked question gets a computed set too, under the same switch, reference day and time budget as any other;
     // a chain's waits for the walk (below)
     env.computed ? Promise.resolve(env.computed)
-      : (opts.computed ?? router.computedSets === true) && !chain
-        ? computeSet(store, question, { kind: 'lookup', range: env.routed.range }, named, opts.now, router, env.spent)
+      : (opts.computed ?? router.computedSets === true) && !chain && !filter.sources?.length
+        ? computeSet(store, query, { kind: 'lookup', range: env.routed.range }, named, opts.now, router, env.spent)
         : Promise.resolve(null),
   ]);
   let walkNamed = named;
@@ -492,14 +518,14 @@ async function multihopAnswer(env: RouteEnv): Promise<AskResult> {
   if (!walk) {
     const fallbackSeeds = await fallbackMultihopSeeds(store, retrieved, queryVector, embedder.model);
     walkNamed = fallbackSeeds;
-    walk = await walkRelations(store, question, fallbackSeeds, { maxHops: router.maxHops, queryVector, model: embedder.model, now: opts.now });
+    walk = await walkRelations(store, query, fallbackSeeds, { maxHops: router.maxHops, queryVector, model: embedder.model, now: opts.now });
   }
   // a chain ("平台组的INC-001是谁修复的？此人还修复过哪些事故？") asks for the set of what it finds, not of what it names
   // first: its set is computed over the entities the walk reached, and kept only when it is scoped to one of them
   let computed = setFirst;
-  if (chain && !env.computed && (opts.computed ?? router.computedSets === true)) {
+  if (chain && !env.computed && !filter.sources?.length && (opts.computed ?? router.computedSets === true)) {
     const found = walk.reached.filter((id) => !walkNamed.includes(id)).slice(0, CHAIN_SET_SCOPES);
-    const set = found.length ? await computeSet(store, question, { kind: 'lookup', range: env.routed.range }, found, opts.now, router, env.spent) : null;
+    const set = found.length ? await computeSet(store, query, { kind: 'lookup', range: env.routed.range }, found, opts.now, router, env.spent) : null;
     const names = set ? new Set((await store.query<{ name: string }>(`SELECT name FROM entities WHERE id = ANY($1::text[])`, [found])).map((r) => r.name)) : new Set<string>();
     computed = set && set.scope && names.has(set.scope) ? set : null;
   }
@@ -509,6 +535,7 @@ async function multihopAnswer(env: RouteEnv): Promise<AskResult> {
   const seenBridgeDocs = new Set(retrieved.map((r) => r.documentId));
   const bridges: SearchResult[] = [];
   for (const b of walk.bridges) {
+    if (!pathMatchesSources(b.path, filter.sources)) continue;
     if (seen.has(b.chunkId) || seenBridgeDocs.has(b.documentId)) continue;
     seen.add(b.chunkId);
     seenBridgeDocs.add(b.documentId);
@@ -518,16 +545,18 @@ async function multihopAnswer(env: RouteEnv): Promise<AskResult> {
   const half = Math.ceil(k / 2);
   const bridgeLead = Math.max(k - half, Math.min(6, bridges.length));
   const found = [...retrieved.slice(0, half), ...bridges.slice(0, bridgeLead), ...retrieved.slice(half), ...bridges.slice(bridgeLead), ...fromGraph].slice(0, k + 8);
-  const list = isListQuestion(question);
+  const list = isListQuestion(query);
   const excerptBudget = list ? (opts.excerpts ?? EXCERPT_CHARS) : 0;
   const [ranked, excerpts]: [QuestionFact[], SearchResult[]] = await Promise.all([
-    factsForQuestion(store, question, found, { limit: opts.facts, queryVector, model: embedder.model, named: [...walkNamed, ...walk.reached], list }),
+    factsForQuestion(store, query, found, { limit: opts.facts, queryVector, model: embedder.model, named: [...walkNamed, ...walk.reached], list }),
     excerptBudget > 0
-      ? namedSurface(store, walkNamed).then((s) => excerptsForQuestion(store, question, found, { budget: excerptBudget, names: s.names, namedDocs: s.docs }))
+      ? namedSurface(store, walkNamed).then((s) => excerptsForQuestion(store, query, found, { budget: excerptBudget, names: s.names, namedDocs: s.docs }))
       : Promise.resolve([]),
   ]);
-  const contexts = [...found, ...excerpts];
-  const steps = stepsAsFacts(walk.steps);
+  const scopedExcerpts = filter.sources?.length ? excerpts.filter((c) => pathMatchesSources(c.path, filter.sources)) : excerpts;
+  const scopedRanked = filter.sources?.length ? ranked.filter((f) => pathMatchesSources(f.path, filter.sources)) : ranked;
+  const contexts = [...found, ...scopedExcerpts];
+  const steps = stepsAsFacts(walk.steps).filter((s) => !filter.sources?.length || pathMatchesSources(s.path, filter.sources));
   const stepIds = new Set(steps.map((s) => s.id));
   // what the walk ordered is its own computation, said apart from the sources' facts: what it took, from how many,
   // by which date, or why it took nothing
@@ -544,8 +573,8 @@ async function multihopAnswer(env: RouteEnv): Promise<AskResult> {
       startDate: null, endDate: null, eventDate: null, path: null, chunkId: null,
     });
   }
-  const facts: PromptFact[] = [...ordering, ...steps, ...ranked.filter((f) => !stepIds.has(f.id))];
-  return compose({ ...env, computed }, contexts, [...facts, ...currentFacts(contexts, facts)], '', routeOf(env.routed, {
+  const facts: PromptFact[] = [...ordering, ...steps, ...scopedRanked.filter((f) => !stepIds.has(f.id))];
+  return compose({ ...env, computed }, contexts, [...facts, ...currentFacts(contexts, facts)], '', routeOf(env.routed, filter, {
     walked: {
       hops: walk.steps.reduce((n, s) => Math.max(n, s.hop), 0), relations: walk.steps.length, reached: walk.reached.length, bridges: walk.bridges.length,
       ...(walk.ordering ? { ordering: walk.ordering } : {}),
@@ -569,15 +598,16 @@ export function passageLabel(c: SearchResult): string {
 
 /** The one completion every route ends in, and its citations. */
 async function compose(env: RouteEnv, firstContexts: SearchResult[], firstRanked: PromptFact[], counts: string, routedFirst: AskRoute, heading?: string): Promise<AskResult> {
-  const { llm, question, computed } = env;
+  const { llm, question, query, filter, computed } = env;
   // a thin first round gets one more, from what it found; a computed set or a timeline is complete already
   let contexts = firstContexts;
   let ranked = firstRanked;
   let routed = routedFirst;
   // a question asking for the latest state is given the newest sources about what it names first: a search ranks
   // last year's report as high as last week's
-  if (env.opts.newest !== false && asksLatest(question)) {
-    const newest = await newestSources(env.store, question, env.named, { now: env.opts.now }).catch(() => []);
+  if (env.opts.newest !== false && asksLatest(query)) {
+    const rawNewest = await newestSources(env.store, query, env.named, { now: env.opts.now }).catch(() => []);
+    const newest = filter.sources?.length ? rawNewest.filter((c) => pathMatchesSources(c.path, filter.sources)) : rawNewest;
     if (newest.length > 0) {
       const lead = new Set(newest.map((c) => c.chunkId));
       contexts = [...newest, ...contexts.filter((c) => !lead.has(c.chunkId))];
@@ -587,30 +617,33 @@ async function compose(env: RouteEnv, firstContexts: SearchResult[], firstRanked
   // a question naming several things, or one thing in several years: a passage of each one's own documents (of each
   // year asked) the passages hold none of
   if (env.opts.subjects !== false && env.subjects.length > 0) {
-    const own = await subjectPassages(env.store, question, env.subjects, contexts, { queryVector: env.queryVector, model: env.embedder.model }).catch(() => null);
+    const own = await subjectPassages(env.store, query, env.subjects, contexts, { queryVector: env.queryVector, model: env.embedder.model }).catch(() => null);
     if (own) {
-      if (own.passages.length) {
+      const ownPassages = filter.sources?.length ? own.passages.filter((c) => pathMatchesSources(c.path, filter.sources)) : own.passages;
+      if (ownPassages.length) {
         const firstExcerpt = contexts.findIndex((c) => c.excerpt);
         const at = firstExcerpt < 0 ? contexts.length : firstExcerpt;
-        contexts = [...contexts.slice(0, at), ...own.passages, ...contexts.slice(at)];
+        contexts = [...contexts.slice(0, at), ...ownPassages, ...contexts.slice(at)];
       }
       if (own.named > 1 || own.added > 0) routed = { ...routed, subjects: { named: own.named, covered: own.covered, added: own.added, concepts: own.concepts, chars: own.chars } };
     }
   }
   if (!computed && routedFirst.kind !== 'timeline' && (env.opts.second ?? env.router.secondRound !== false)) {
-    const more = await secondRound(env.store, question, {
+    const more = await secondRound(env.store, query, {
       named: env.named, contexts, facts: ranked, chain: routedFirst.kind === 'multihop' || isChainQuestion(question),
       queryVector: env.queryVector, model: env.embedder.model,
     }).catch(() => null);
     if (more) {
-      contexts = [...contexts, ...more.chunks];
-      ranked = [...ranked, ...more.facts];
-      routed = { ...routed, second: { chunks: more.chunks.length, facts: more.facts.length, ...more.reason, statements: more.statements, ms: more.ms } };
+      const moreChunks = filter.sources?.length ? more.chunks.filter((c) => pathMatchesSources(c.path, filter.sources)) : more.chunks;
+      const moreFacts = filter.sources?.length ? more.facts.filter((f) => pathMatchesSources(f.path, filter.sources)) : more.facts;
+      contexts = [...contexts, ...moreChunks];
+      ranked = [...ranked, ...moreFacts];
+      routed = { ...routed, second: { chunks: moreChunks.length, facts: moreFacts.length, ...more.reason, statements: more.statements, ms: more.ms } };
     }
   }
   // the documents behind the first passages, read further: the row after a table's cut, the chunk naming what is asked
   if (env.opts.widen !== false) {
-    const wide = await widenPassages(env.store, question, contexts).catch(() => null);
+    const wide = await widenPassages(env.store, query, contexts).catch(() => null);
     if (wide && wide.documents > 0) {
       contexts = wide.contexts;
       routed = { ...routed, widened: { documents: wide.documents, chars: wide.chars } };
@@ -619,15 +652,16 @@ async function compose(env: RouteEnv, firstContexts: SearchResult[], firstRanked
   // a question asking for a value: the lines of the documents in hand that name its metric (a filing is 87,000
   // characters, a passage 1,500, and the passage the search returned was the heading or the other period's table)
   let methodHintBlock = '';
-  if (env.opts.rows !== false && asksForValue(question)) {
+  if (env.opts.rows !== false && asksForValue(query)) {
     const names = env.subjects.filter((s) => !s.concept).map((s) => s.text);
-    const terms = metricTerms(question, names);
-    const rows = await rowExcerpts(env.store, question, contexts, { names, visible: shownOf }).catch(() => []);
+    const terms = metricTerms(query, names);
+    const rawRows = await rowExcerpts(env.store, query, contexts, { names, visible: shownOf }).catch(() => []);
+    const rows = filter.sources?.length ? rawRows.filter((c) => pathMatchesSources(c.path, filter.sources)) : rawRows;
     if (rows.length) {
       contexts = [...contexts, ...rows];
       routed = { ...routed, rows: { documents: rows.length, chars: rows.reduce((n, r) => n + r.content.length, 0), terms } };
     }
-    const hints = matchingMethodHints(env.store.dataDir, question, terms);
+    const hints = matchingMethodHints(env.store.dataDir, query, terms);
     if (hints.length > 0) {
       routed = { ...routed, methodHints: hints.length };
       methodHintBlock = `\n\n# Learned reading methods\nVerified locations and unit conventions from prior checked answers:\n${hints.join('\n')}`;
@@ -635,9 +669,10 @@ async function compose(env: RouteEnv, firstContexts: SearchResult[], firstRanked
   }
   // structured statement table cells (v_table_facts): lossless values with scale and line refs across all named companies
   const tableResult = env.opts.rows !== false
-    ? await tableFactsForAsk(env.store, question, env.subjects, {
+    ? await tableFactsForAsk(env.store, query, env.subjects, {
         embedder: env.embedder,
         paths: [...new Set(contexts.map((c) => c.path).filter((p) => p.startsWith('raw/docs/')))],
+        sources: filter.sources,
       }).catch(() => null)
     : null;
   if (tableResult) {

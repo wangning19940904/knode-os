@@ -4,6 +4,7 @@ import { knownMetricsInText } from '../tables/labels.js';
 import { tableMatrix, type TableCell, type TableCoverage, type TableMatrix } from '../tables/store.js';
 import type { ClaimItem } from '../types.js';
 import { asksForValue, metricTerms } from './rows.js';
+import { pathMatchesSources } from './scope-prefix.js';
 import type { Subject } from './subjects.js';
 
 /** Maximum rows rendered into Ask's prompt so wide matrices stay bounded. */
@@ -81,7 +82,7 @@ export async function tableFactsForAsk(
   store: Store,
   question: string,
   subjects: readonly Subject[],
-  opts: { embedder?: EmbeddingProvider; paths?: string[] } = {},
+  opts: { embedder?: EmbeddingProvider; paths?: string[]; sources?: string[] | null } = {},
 ): Promise<AskTableFactsResult | null> {
   const knownMetrics = knownMetricsInText(question);
   if (!knownMetrics.length && !asksForValue(question)) return null;
@@ -115,13 +116,16 @@ export async function tableFactsForAsk(
   ).catch(() => null);
 
   if (matrix && matrix.rows.length) {
-    const { facts, cells } = matrixToFacts(matrix);
+    const scopedMatrix: TableMatrix = opts.sources?.length
+      ? { ...matrix, rows: matrix.rows.filter((row) => pathMatchesSources(row.path, opts.sources)) }
+      : matrix;
+    const { facts, cells } = matrixToFacts(scopedMatrix);
     if (facts.length) {
       return {
         facts,
         summary: {
           metrics,
-          subjects: new Set(matrix.rows.map((r) => r.subject)).size,
+          subjects: new Set(scopedMatrix.rows.map((r) => r.subject)).size,
           rows: facts.length,
           cells,
         },
@@ -132,7 +136,7 @@ export async function tableFactsForAsk(
 
   // Fallback for transposed tables where row labels are time periods (e.g. "2024年第1周")
   // and column headers (`period`) hold the metric names (e.g. "服务可用性", "支付成功率").
-  return queryTransposedTableFacts(store, metrics, querySubjects, periods, opts.paths);
+  return queryTransposedTableFacts(store, metrics, querySubjects, periods, opts.paths, opts.sources);
 }
 
 const TRANSPOSED_ROWS_MAX = 120;
@@ -147,6 +151,7 @@ async function queryTransposedTableFacts(
   subjects: readonly string[] | undefined,
   periods: readonly string[],
   paths: readonly string[] | undefined,
+  sources?: readonly string[] | null,
 ): Promise<AskTableFactsResult | null> {
   const metricPatterns = metrics
     .map((m) => m.trim())
@@ -189,7 +194,7 @@ async function queryTransposedTableFacts(
     source_path: string;
     line: number | null;
   };
-  const rows = await store
+  const rawRows = await store
     .query<TransposedTableRow>(
       `SELECT tf.subject, tf.label, tf.period, tf.value_num, tf.value_text, tf.unit, tf.source_path, tf.line
          FROM table_facts tf
@@ -199,6 +204,7 @@ async function queryTransposedTableFacts(
       params,
     )
     .catch((): TransposedTableRow[] => []);
+  const rows = sources?.length ? rawRows.filter((row) => pathMatchesSources(row.source_path, sources as string[])) : rawRows;
 
   if (!rows.length) return null;
 

@@ -2,6 +2,7 @@ import path from 'node:path';
 import type { AppContext } from '../context.js';
 import { isGenericSelfReference } from '../graph/normalize.js';
 import { classifyQuestion, isChainQuestion } from '../search/route.js';
+import { pathMatchesSources, resolveQuestionScopeFilter, stripScopePreamble } from '../search/scope-prefix.js';
 import { search } from '../search/search.js';
 import { secondRound } from '../search/second.js';
 import { tableFactsForAsk } from '../search/table-facts.js';
@@ -9,7 +10,7 @@ import { walkRelations } from '../search/walk.js';
 import { queryClaims } from '../store/claims.js';
 import { corpusCoverageSummary, formatCoverageNote } from '../store/coverage.js';
 import { toVectorLiteral, VECTOR_TYPE } from '../store/db.js';
-import { NO_FILTER, NO_TEMPORAL, type ResolvedScopeFilter, type ResolvedTemporal } from '../store/resolver.js';
+import { NO_TEMPORAL, type ResolvedScopeFilter, type ResolvedTemporal } from '../store/resolver.js';
 import { toDateString } from '../store/temporal.js';
 import { collectEscalations } from '../wiki/corpus-views.js';
 import { matchEntities, type PackEntity } from './pack.js';
@@ -105,6 +106,7 @@ export interface PreflightMap {
     matchedSubjects: number;
     missingSubjects: string[];
   };
+  scopePrefixes?: string[];
   elapsedMs: number;
 }
 
@@ -795,24 +797,25 @@ export async function buildPreflightMap(
   const maxClaims = opts.maxClaims ?? DEFAULT_MAX_CLAIMS;
   const maxTableFacts = opts.maxTableFacts ?? DEFAULT_MAX_TABLE_FACTS;
   const temporal = opts.temporal ?? NO_TEMPORAL;
-  const filter = opts.filter ?? NO_FILTER;
-  const explicitCodes = extractExplicitSubjectCodes(question);
+  const filter = await resolveQuestionScopeFilter(ctx.store, question, opts.filter);
+  const query = stripScopePreamble(question, filter);
+  const explicitCodes = extractExplicitSubjectCodes(query);
   const entityLookupLimit = explicitCodes.length > 0 ? Math.max(maxEntities, Math.min(24, explicitCodes.length + 4)) : maxEntities;
-  const routed = classifyQuestion(question);
-  const isMultihop = routed.kind === 'multihop' || isChainQuestion(question);
+  const routed = classifyQuestion(query);
+  const isMultihop = routed.kind === 'multihop' || isChainQuestion(query);
 
   let queryVector: number[] | undefined;
   if (ctx.config.embedding.provider !== 'local' && ctx.embedder.model !== 'local-hash-v1') {
     try {
-      queryVector = (await ctx.embedder.embed([question.slice(0, 500)]))[0];
+      queryVector = (await ctx.embedder.embed([query.slice(0, 500)]))[0];
     } catch {
       queryVector = undefined;
     }
   }
 
   const [rawMatchedEntities, searchHits] = await Promise.all([
-    matchEntities(ctx, question, entityLookupLimit, { temporal, filter }).catch(() => [] as PackEntity[]),
-    search(ctx.store, ctx.embedder, question, {
+    matchEntities(ctx, query, entityLookupLimit, { temporal, filter }).catch(() => [] as PackEntity[]),
+    search(ctx.store, ctx.embedder, query, {
       k: Math.max(maxFiles + 6, 14),
       mode: 'sag',
       heat: ctx.config.heat,
@@ -829,7 +832,7 @@ export async function buildPreflightMap(
   const matchedEntities = rawMatchedEntities.filter((entity) => !isGenericSelfReference(entity.name));
   if (matchedEntities.length < 3 && explicitCodes.length === 0) {
     const existingIds = new Set(matchedEntities.map((entity) => entity.id));
-    const semanticHits = await fetchSemanticEntities(ctx, question, existingIds, Math.min(3, maxEntities - matchedEntities.length), queryVector);
+    const semanticHits = await fetchSemanticEntities(ctx, query, existingIds, Math.min(3, maxEntities - matchedEntities.length), queryVector);
     matchedEntities.push(...semanticHits);
   }
 
@@ -868,19 +871,19 @@ export async function buildPreflightMap(
 
   const claimCounts = await fetchEntityClaimCounts(ctx, displayEntityIds);
   const [graphBundle, claimBundle, tableBundle, globalContext, walkBundle, secondBundle, coverage, allEscalations] = await Promise.all([
-    fetchGraphNeighborhood(ctx, question, walkSeeds, maxRelations, { isMultihop }),
-    fetchRelevantClaims(ctx, question, displayEntities, maxClaims, temporal, filter, claimCounts),
-    tableFactsForAsk(ctx.store, question, subjects, { embedder: ctx.embedder, paths: hitPaths }).catch(() => null),
-    fetchGlobalContext(ctx, question, displayEntities.map((e) => e.name)),
+    fetchGraphNeighborhood(ctx, query, walkSeeds, maxRelations, { isMultihop }),
+    fetchRelevantClaims(ctx, query, displayEntities, maxClaims, temporal, filter, claimCounts),
+    tableFactsForAsk(ctx.store, query, subjects, { embedder: ctx.embedder, paths: hitPaths, sources: filter.sources }).catch(() => null),
+    fetchGlobalContext(ctx, query, displayEntities.map((e) => e.name)),
     isMultihop && walkSeeds.length > 0
-      ? walkRelations(ctx.store, question, walkSeeds, {
+      ? walkRelations(ctx.store, query, walkSeeds, {
           maxHops: 4,
           queryVector,
           model: ctx.embedder.model,
         }).catch(() => null)
       : Promise.resolve(null),
     isMultihop && searchHits.length > 0
-      ? secondRound(ctx.store, question, {
+      ? secondRound(ctx.store, query, {
           named: walkSeeds,
           contexts: searchHits,
           facts: [],
@@ -895,7 +898,7 @@ export async function buildPreflightMap(
   const coverageNote = coverage ? formatCoverageNote(coverage) : null;
   const entityNamesLower = new Set(displayEntities.flatMap((entity) => [entity.name.toLowerCase(), ...entity.aliases.map((a) => a.toLowerCase())]));
   const matchedEscalations = allEscalations.filter((item) => entityNamesLower.has(item.subject.toLowerCase()));
-  const pickedEscalations = (matchedEscalations.length > 0 ? matchedEscalations : isGlobalOrAggregationQuestion(question) ? allEscalations : [])
+  const pickedEscalations = (matchedEscalations.length > 0 ? matchedEscalations : isGlobalOrAggregationQuestion(query) ? allEscalations : [])
     .slice(0, 3)
     .map((item) => `[${item.kind}] ${item.subject}: ${compactSnippet(item.title, 100)}`);
 
@@ -913,10 +916,14 @@ export async function buildPreflightMap(
   const fileMap = new Map<string, PreflightFile>();
   const bridgeDocs: { hit: (typeof searchHits)[number]; label: string }[] = [];
   if (walkBundle?.bridges?.length) {
-    for (const b of walkBundle.bridges) bridgeDocs.push({ hit: b, label: 'bridge' });
+    for (const b of walkBundle.bridges) {
+      if (pathMatchesSources(b.path, filter.sources)) bridgeDocs.push({ hit: b, label: 'bridge' });
+    }
   }
   if (secondBundle?.chunks?.length) {
-    for (const c of secondBundle.chunks) bridgeDocs.push({ hit: c, label: 'hop2' });
+    for (const c of secondBundle.chunks) {
+      if (pathMatchesSources(c.path, filter.sources)) bridgeDocs.push({ hit: c, label: 'hop2' });
+    }
   }
   const primarySlots = bridgeDocs.length > 0 ? Math.max(4, maxFiles - Math.min(4, bridgeDocs.length)) : maxFiles;
   const rankedSearchHits = [...searchHits].sort((left, right) => {
@@ -972,13 +979,16 @@ export async function buildPreflightMap(
     }
   }
 
-  const walkSteps: PreflightWalkStep[] = (walkBundle?.steps ?? []).slice(0, 8).map((step) => ({
-    hop: step.hop,
-    source: step.source,
-    type: step.type,
-    target: step.target,
-    path: step.path,
-  }));
+  const walkSteps: PreflightWalkStep[] = (walkBundle?.steps ?? [])
+    .filter((step) => !filter.sources?.length || pathMatchesSources(step.path, filter.sources))
+    .slice(0, 8)
+    .map((step) => ({
+      hop: step.hop,
+      source: step.source,
+      type: step.type,
+      target: step.target,
+      path: step.path,
+    }));
 
   const directories: PreflightDirectory[] = [...dirCounts.entries()]
     .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
@@ -1018,6 +1028,7 @@ export async function buildPreflightMap(
     totalMatchedClaims: claimBundle.total,
     tableFacts,
     ...(tableCoverage ? { tableCoverage } : {}),
+    ...(filter.sources?.length ? { scopePrefixes: filter.sources } : {}),
     elapsedMs: Date.now() - started,
   };
 }
@@ -1060,6 +1071,9 @@ export function formatPreflightMap(map: PreflightMap, maxChars = DEFAULT_MAX_CHA
   }
   if (map.coverageNote) {
     header.push(`_${map.coverageNote}_`);
+  }
+  if (map.scopePrefixes && map.scopePrefixes.length > 0) {
+    header.push(`_Scoped to: ${map.scopePrefixes.map((prefix) => `\`${prefix}/\``).join(', ')}_`);
   }
 
   const sections: { key: string; priority: number; budget: number; lines: string[] }[] = [];
