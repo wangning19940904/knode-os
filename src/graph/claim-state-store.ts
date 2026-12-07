@@ -299,7 +299,7 @@ export async function supersedeByAttribute(store: Store, opts: { claimsPerBatch?
     }
     changed += ids.length;
   }
-  changed += await supersedeSemanticUpdates(store, { subjects: opts.subjects });
+  changed += await supersedeSemanticUpdates(store, { subjects: opts.subjects, claimsPerBatch: opts.claimsPerBatch });
   return changed;
 }
 
@@ -310,65 +310,97 @@ export async function supersedeByAttribute(store: Store, opts: { claimsPerBatch?
  * (high predicate/stem overlap via `alikeWording`), mark the older claim
  * `superseded_by` the newer one so stale facts stop competing with current state.
  */
-export async function supersedeSemanticUpdates(store: Store, opts: { subjects?: string[] } = {}): Promise<number> {
+export async function supersedeSemanticUpdates(store: Store, opts: { claimsPerBatch?: number; subjects?: string[] } = {}): Promise<number> {
   const filter = opts.subjects?.length ? ` AND c.subject_id = ANY($1::text[])` : '';
-  const rows = await store.query<{
-    id: string;
-    subject: string;
-    type: string;
-    object_id: string | null;
-    statement: string;
-    eff: string | Date;
-    valid_to: string | Date | null;
-    superseded_by: string | null;
-    tx_from: string | Date;
-  }>(
-    `SELECT c.id, COALESCE(se.canonical_id, c.subject_id) AS subject, c.type, c.object_id, c.statement,
-            COALESCE(c.effective_at, c.event_at, c.valid_from) AS eff, c.valid_to, c.superseded_by, c.tx_from
-     FROM claims c JOIN entities se ON se.id = c.subject_id
-     WHERE c.tx_to IS NULL AND c.canonical_id IS NULL AND c.attribute IS NULL
+  const taking = `c.tx_to IS NULL AND c.canonical_id IS NULL AND c.attribute IS NULL
        AND c.status = 'fact' AND c.kind = 'fact'
-       AND COALESCE(c.effective_at, c.event_at, c.valid_from) IS NOT NULL${filter}
-     ORDER BY subject, c.type, c.object_id, eff ASC, c.tx_from ASC, c.id ASC
-     LIMIT 20000`,
-    opts.subjects?.length ? [opts.subjects] : [],
+       AND COALESCE(c.effective_at, c.event_at, c.valid_from) IS NOT NULL`;
+  const batches = packSubjectBatches(
+    await store.query<{ subject_id: string; subject: string; n: number }>(
+      `WITH eligible AS (
+         SELECT COALESCE(se.canonical_id, c.subject_id) AS subject, c.type, c.object_id
+         FROM claims c JOIN entities se ON se.id = c.subject_id
+         WHERE ${taking}${filter}
+         GROUP BY 1, 2, 3
+         HAVING count(*) >= 2
+            AND min(date_trunc('day', COALESCE(c.effective_at, c.event_at, c.valid_from) AT TIME ZONE 'UTC'))
+              < max(date_trunc('day', COALESCE(c.effective_at, c.event_at, c.valid_from) AT TIME ZONE 'UTC'))
+       )
+       SELECT c.subject_id, COALESCE(se.canonical_id, c.subject_id) AS subject, count(*)::int AS n
+       FROM claims c
+       JOIN entities se ON se.id = c.subject_id
+       JOIN eligible g
+         ON g.subject = COALESCE(se.canonical_id, c.subject_id)
+        AND g.type = c.type
+        AND g.object_id IS NOT DISTINCT FROM c.object_id
+       WHERE ${taking}${filter}
+       GROUP BY 1, 2`,
+      opts.subjects?.length ? [opts.subjects] : [],
+    ),
+    opts.claimsPerBatch ?? SERIES_CLAIMS_PER_BATCH,
   );
-  if (rows.length < 2) return 0;
+  if (batches.length === 0) return 0;
 
-  const ids: string[] = [];
-  const marks: string[] = [];
+  const pause = breather();
   const dayOf = (v: string | Date | null) => toDateString(v) ?? '';
+  let totalChanged = 0;
 
-  for (const group of groupBy(rows, (r) => `${r.subject}\u0000${r.type}\u0000${r.object_id ?? ''}`).values()) {
-    if (group.length < 2) continue;
-    const wordings = group.map((r) => wordingOf(r.statement));
-    for (let i = 0; i < group.length - 1; i++) {
-      const older = group[i];
-      if (older.superseded_by) continue;
-      const olderDay = dayOf(older.eff);
-      if (!olderDay) continue;
-      const validTo = dayOf(older.valid_to);
-      const cutoff = validTo && validTo > olderDay ? validTo : olderDay;
-      for (let j = i + 1; j < group.length; j++) {
-        const newer = group[j];
-        const newerDay = dayOf(newer.eff);
-        if (!newerDay || newerDay <= cutoff) continue;
-        if (older.statement === newer.statement) continue;
-        if (alikeWording(wordings[i], wordings[j]) !== null) {
-          ids.push(older.id);
-          marks.push(newer.id);
-          break;
+  for (const batch of batches) {
+    await pause();
+    const rows = await store.query<{
+      id: string;
+      subject: string;
+      type: string;
+      object_id: string | null;
+      statement: string;
+      eff: string | Date;
+      valid_to: string | Date | null;
+      superseded_by: string | null;
+      tx_from: string | Date;
+    }>(
+      `SELECT c.id, COALESCE(se.canonical_id, c.subject_id) AS subject, c.type, c.object_id, c.statement,
+              COALESCE(c.effective_at, c.event_at, c.valid_from) AS eff, c.valid_to, c.superseded_by, c.tx_from
+       FROM claims c JOIN entities se ON se.id = c.subject_id
+       WHERE ${taking} AND c.subject_id = ANY($1::text[])
+       ORDER BY subject, c.type, c.object_id, eff ASC, c.tx_from ASC, c.id ASC`,
+      [batch.subjectIds],
+    );
+    if (rows.length < 2) continue;
+
+    const ids: string[] = [];
+    const marks: string[] = [];
+    for (const group of groupBy(rows, (r) => `${r.subject}\u0000${r.type}\u0000${r.object_id ?? ''}`).values()) {
+      if (group.length < 2) continue;
+      const wordings = group.map((r) => wordingOf(r.statement));
+      for (let i = 0; i < group.length - 1; i++) {
+        const older = group[i];
+        if (older.superseded_by) continue;
+        const olderDay = dayOf(older.eff);
+        if (!olderDay) continue;
+        const validTo = dayOf(older.valid_to);
+        const cutoff = validTo && validTo > olderDay ? validTo : olderDay;
+        for (let j = i + 1; j < group.length; j++) {
+          const newer = group[j];
+          const newerDay = dayOf(newer.eff);
+          if (!newerDay || newerDay <= cutoff) continue;
+          if (older.statement === newer.statement) continue;
+          if (alikeWording(wordings[i], wordings[j]) !== null) {
+            ids.push(older.id);
+            marks.push(newer.id);
+            break;
+          }
         }
       }
     }
+    for (let i = 0; i < ids.length; i += 5000) {
+      await store.query(
+        `UPDATE claims c SET superseded_by = x.s FROM unnest($1::text[], $2::text[]) AS x(id, s) WHERE c.id = x.id`,
+        [ids.slice(i, i + 5000), marks.slice(i, i + 5000)],
+      );
+    }
+    totalChanged += ids.length;
   }
-  for (let i = 0; i < ids.length; i += 5000) {
-    await store.query(
-      `UPDATE claims c SET superseded_by = x.s FROM unnest($1::text[], $2::text[]) AS x(id, s) WHERE c.id = x.id`,
-      [ids.slice(i, i + 5000), marks.slice(i, i + 5000)],
-    );
-  }
-  return ids.length;
+  return totalChanged;
 }
 
 /**

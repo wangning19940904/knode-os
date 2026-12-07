@@ -5,7 +5,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { AppContext, createContext } from '../src/context.js';
 import { initDataDir } from '../src/fs/datadir.js';
 import { ALIAS_SUGGESTIONS_PER_RUN, renameIn, resolveEntityContext } from '../src/graph/entity-context.js';
-import { RawExtractReply } from '../src/graph/llm-extract.js';
+import { isGenericSelfReference, RawExtractReply } from '../src/graph/llm-extract.js';
 import { enqueueTier1, runTier1Pass } from '../src/graph/tier1.js';
 import { sync } from '../src/ingest/sync.js';
 import { LlmClient } from '../src/llm/client.js';
@@ -191,10 +191,15 @@ describe('the rename rule on the finance statements', () => {
     const llm = stubExtractor(docs);
     for (let i = 0; i < 10; i++) if ((await runTier1Pass(store, ctx.config, llm, { batchSize: 64 })).queued === 0) break;
 
-    // the fixture stands as finance did: every entity a case names is live under that name, with a specific type
+    // concrete entities stay live under their name and type; generic self-references ("公司", "上市公司") are filtered by Tier-1 extraction
     const live = await store.query<{ name: string; type: string }>(`SELECT name, type FROM entities WHERE tx_to IS NULL AND canonical_id IS NULL`);
     const typeOf = new Map(live.map((e) => [e.name, e.type]));
-    for (const c of CASES) for (const [name, type] of c.entities) expect(typeOf.get(name), `${name} in 「${c.statement}」`).toBe(type);
+    for (const c of CASES) {
+      for (const [name, type] of c.entities) {
+        if (isGenericSelfReference(name)) expect(typeOf.get(name), `${name} in 「${c.statement}」`).toBeUndefined();
+        else expect(typeOf.get(name), `${name} in 「${c.statement}」`).toBe(type);
+      }
+    }
     const claims = await store.query<{ statement: string }>(`SELECT statement FROM claims WHERE tx_to IS NULL AND status = 'fact'`);
     expect(new Set(claims.map((c) => c.statement))).toEqual(new Set(CASES.map((c) => c.statement)));
 
