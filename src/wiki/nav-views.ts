@@ -552,9 +552,56 @@ const CONTENTS_TOP = 20;
  * nobody has read through knode yet; this ranks by how many documents stand
  * on a page.
  */
+const WHERE_TO_START_MAX_LINES = 40;
+
+async function buildWhereToStart(
+  ctx: PagesContext,
+  entities: EntityPageRow[],
+  dirs: { dir: string; n: number }[],
+): Promise<string[]> {
+  const file = 'wiki/index.md';
+  const lines: string[] = [];
+  const hasEscalations = fs.existsSync(path.join(ctx.dataDir, 'wiki/escalations.md'));
+  if (hasEscalations) {
+    lines.push(`* **Red flags & conflicts:** [Escalations](${relLink(file, 'wiki/escalations.md')}) — ranked conflicts, cross-basis metric divergences, and unresolved gaps`);
+  }
+  const communities = await ctx.store.query<{ path: string; title: string | null }>(
+    `SELECT path, title FROM documents WHERE root = 'wiki' AND status = 'indexed' AND path LIKE 'wiki/communities/%' AND path <> 'wiki/communities/index.md' ORDER BY path LIMIT 8`,
+  ).catch(() => []);
+  if (communities.length > 0) {
+    const links = communities.map((c) => `[${label(c.title || path.posix.basename(c.path, '.md'))}](${relLink(file, c.path)})`).join(', ');
+    lines.push(`* **Topic clusters:** ${links} — cross-document entity communities`);
+  }
+  const byType = new Map<string, EntityPageRow[]>();
+  for (const entity of entities) {
+    if (entity.claims <= 0) continue;
+    const group = byType.get(entity.type) ?? [];
+    if (group.length < 3) {
+      group.push(entity);
+      byType.set(entity.type, group);
+    }
+  }
+  const rankedTypes = [...byType.entries()]
+    .sort((a, b) => b[1].reduce((sum, item) => sum + item.claims, 0) - a[1].reduce((sum, item) => sum + item.claims, 0))
+    .slice(0, 8);
+  for (const [type, hubs] of rankedTypes) {
+    const hubLinks = hubs.map((h) => `[${label(h.name)}](${relLink(file, h.wikiPath)})`).join(', ');
+    const docs = Math.max(...hubs.map((h) => h.docs));
+    lines.push(`* **${type} hubs:** ${hubLinks} — up to ${plural(docs, 'document')}; open first for current state, timeline, and comparisons`);
+  }
+  if (dirs.some((d) => d.dir === 'disagreements' && d.n > 0)) {
+    lines.push(`* **Disagreements:** [Disagreements index](${relLink(file, 'wiki/disagreements/index.md')}) — contradictory claims side-by-side`);
+  }
+  if (dirs.some((d) => d.dir === 'timelines' && d.n > 0)) {
+    lines.push(`* **Chronology:** [Timelines index](${relLink(file, 'wiki/timelines/index.md')}) — dated events across documents`);
+  }
+  if (lines.length === 0) return [];
+  return ['## Where to start', '', ...lines.slice(0, WHERE_TO_START_MAX_LINES - 2), ''];
+}
+
 export const wikiContents: PageGenerator = {
   kind: 'wiki_contents',
-  version: 1,
+  version: 2,
   llm: false,
   mode: 'region',
   async plan(ctx) {
@@ -566,8 +613,12 @@ export const wikiContents: PageGenerator = {
     const summaries = sources.filter((r) => r.target).length;
     const folders = new Set(sources.map((r) => r.group)).size;
     const types = new Set(entities.map((e) => e.type)).size;
-    const lines = ['## Contents', ''];
+    const startMap = await buildWhereToStart(ctx, entities, dirs);
+    const lines = [...startMap, '## Contents', ''];
     lines.push(`* [Overview](${relLink(file, 'wiki/overview.md')}) — what this knowledge base holds: ${plural(sources.length, 'document')}, ${plural(entities.length, 'entity page')}, the kinds of claims, the dates they cover`);
+    if (fs.existsSync(path.join(ctx.dataDir, 'wiki/escalations.md'))) {
+      lines.push(`* [Escalations](${relLink(file, 'wiki/escalations.md')}) — ranked red flags, conflicts, basis divergences, and open gaps`);
+    }
     if (sources.length) lines.push(`* [Sources](${relLink(file, sourcesTree.hubFile)}) — ${plural(sources.length, 'document')} in ${plural(folders, 'folder')}, ${fmt(summaries)} with a summary page`);
     if (entities.length) lines.push(`* [Entities](${relLink(file, entitiesTree.hubFile)}) — ${plural(entities.length, 'entity page')} in ${plural(types, 'type')}`);
     // and the folders initDataDir seeded with an index that hold no page yet (datasets, dreams, …)
@@ -580,7 +631,7 @@ export const wikiContents: PageGenerator = {
       for (const e of top) lines.push(`* [${label(e.name)}](${relLink(file, e.wikiPath)}) — ${e.type}, ${plural(e.claims, 'claim')} from ${plural(e.docs, 'document')}`);
     }
     const text = lines.join('\n');
-    return { deps: [{ kind: 'set', id: 'contents', sha: sha16(text) }], inputsSha: sha16(['wiki_contents@1', text]), data: { text } };
+    return { deps: [{ kind: 'set', id: 'contents', sha: sha16(text) }], inputsSha: sha16(['wiki_contents@2', text]), data: { text } };
   },
   async render(_ctx, _pagePath, plan) {
     return { frontmatter: {}, regions: { contents: plan.data.text as string } };

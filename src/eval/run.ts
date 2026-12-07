@@ -96,6 +96,8 @@ export interface RunOptions {
   chatConnection?: string;
   /** The model every system builds and answers with ('' = Codex's default, or the connection's). */
   model?: string;
+  /** Optional per-system model overrides for cross-model-tier ROI evaluation (e.g. { 'agent-grep': 'gpt-5.4', 'agent-knode-full': 'gpt-5.4-mini' }). */
+  systemModels?: Record<string, string>;
   /**
    * An OpenAI-compatible embedding endpoint (a local bge-m3, say) that embeds in
    * place of the workspace's embedder, under its identity, once it reproduces the
@@ -673,7 +675,14 @@ export async function runEval(opts: RunOptions): Promise<RunResult> {
       packs: opts.packs.map((p) => path.basename(p)),
       systems: opts.systems,
       suites: [...suites],
-      model: { connection: opts.replayOnly ? 'replay-only' : opts.chatChain ?? opts.chatConnection ?? 'codex-cli', label: backend.label, buildEffort: models.buildEffort, answerEffort: models.answerEffort, ...(opts.agentChain ? { agents: opts.agentChain } : {}) },
+      model: {
+        connection: opts.replayOnly ? 'replay-only' : opts.chatChain ?? opts.chatConnection ?? 'codex-cli',
+        label: backend.label,
+        buildEffort: models.buildEffort,
+        answerEffort: models.answerEffort,
+        ...(opts.agentChain ? { agents: opts.agentChain } : {}),
+        ...(opts.systemModels && Object.keys(opts.systemModels).length ? { systemModels: opts.systemModels } : {}),
+      },
       judge: { connection: opts.judgeChain ?? opts.judgeProvider ?? 'claude-cli', label: judgeClient.label },
       embedding: `${embedder.model} (${embedder.dimensions})`,
       database: { kind: database.kind, at: describeDatabase(database), ...(database.kind === 'postgres' ? { poolSize: database.poolSize } : {}) },
@@ -859,16 +868,18 @@ export async function runEval(opts: RunOptions): Promise<RunResult> {
         }
         for (const s of members) {
           for (const other of members) if (other !== s) await other.release?.(env);
+          const sysModel = opts.systemModels?.[s.id];
+          const sysEnv = sysModel ? { ...env, models: { ...env.models, model: sysModel } } : env;
           const tasks = (isAgent(s) ? agentTasks : allTasks).filter((t) => t.suite !== 'learning');
           for (let r = 1; r <= repeatsOf(s); r++) {
-            await answerAll(store, meter, env, s, repeatedTasks(tasks, r, repeatSample), fraction, seed, concurrencyFor(s, leaves), progress, undefined, r, stop.signal, { retries: answerRetries, retryDelayMs: answerRetryDelayMs });
+            await answerAll(store, meter, sysEnv, s, repeatedTasks(tasks, r, repeatSample), fraction, seed, concurrencyFor(s, leaves), progress, undefined, r, stop.signal, { retries: answerRetries, retryDelayMs: answerRetryDelayMs });
             triggerStreamScoring();
           }
           if (learning) {
-            await answerAll(store, meter, env, s, learning.before, fraction, seed, () => 1, progress, undefined, 1, stop.signal, { retries: answerRetries, retryDelayMs: answerRetryDelayMs });
+            await answerAll(store, meter, sysEnv, s, learning.before, fraction, seed, () => 1, progress, undefined, 1, stop.signal, { retries: answerRetries, retryDelayMs: answerRetryDelayMs });
             triggerStreamScoring();
           }
-          await retrieveAll(store, env, s, allTasks, fraction, seed, stop.signal);
+          await retrieveAll(store, sysEnv, s, allTasks, fraction, seed, stop.signal);
         }
         // generated knowledge, once per build
         const exporter = members.find((s) => s.exportKnowledge);
@@ -927,13 +938,15 @@ export async function runEval(opts: RunOptions): Promise<RunResult> {
           }
           const batchSample = repeatSampleOf(tasks, opts.repeatSample, seed);
           for (const s of members) {
+            const sysModel = opts.systemModels?.[s.id];
+            const sysEnv = sysModel ? { ...env, models: { ...env.models, model: sysModel } } : env;
             const own = (isAgent(s) && agentUpdates ? tasks.filter((t) => agentUpdates.has(t.id)) : tasks).filter((t) => t.suite !== 'learning');
             for (let r = 1; r <= repeatsOf(s); r++) {
-              await answerAll(store, meter, env, s, repeatedTasks(own, r, batchSample), fraction, seed, concurrencyFor(s, leaves), progress, batch, r, stop.signal, { retries: answerRetries, retryDelayMs: answerRetryDelayMs });
+              await answerAll(store, meter, sysEnv, s, repeatedTasks(own, r, batchSample), fraction, seed, concurrencyFor(s, leaves), progress, batch, r, stop.signal, { retries: answerRetries, retryDelayMs: answerRetryDelayMs });
               triggerStreamScoring();
             }
             if (learning) {
-              await answerAll(store, meter, env, s, learning.byBatch.get(batch) ?? [], fraction, seed, () => 1, progress, batch, 1, stop.signal, { retries: answerRetries, retryDelayMs: answerRetryDelayMs });
+              await answerAll(store, meter, sysEnv, s, learning.byBatch.get(batch) ?? [], fraction, seed, () => 1, progress, batch, 1, stop.signal, { retries: answerRetries, retryDelayMs: answerRetryDelayMs });
               triggerStreamScoring();
             }
           }

@@ -8,7 +8,7 @@ import { DataSourceRegistry } from '../datasource/registry.js';
 import { QueryResult } from '../datasource/types.js';
 import { safePath } from '../fs/files.js';
 import { clearSourceSummaryFailure, readSourceSummary, readSourceSummaryFailure, recordSourceSummaryFailure, SourceSummaryCache, writeSourceSummary } from '../fs/sidecar.js';
-import { formatValue } from '../graph/claim-state.js';
+import { basisKey, formatValue } from '../graph/claim-state.js';
 import { slugify } from '../graph/store.js';
 import { applyDocScope } from '../ingest/apply.js';
 import { EmbeddingProvider } from '../ingest/embeddings.js';
@@ -163,6 +163,9 @@ function knodeMeta(view: PageKind, inputs: Record<string, string[]>): Record<str
 export const ENTITY_PAGE_CLAIMS = 300;
 /** Claims about other entities that name this one, and relations, listed at most. */
 const ENTITY_PAGE_LINKED = 60;
+/** Long entity page threshold for synthesizing a top `## Current picture` digest (pay-by-the-line reading). */
+export const CURRENT_PICTURE_CHAR_THRESHOLD = 8_000;
+export const CURRENT_PICTURE_ITEM_THRESHOLD = 40;
 
 interface PageClaim {
   id: string; statement: string; status: string; kind?: string; valid_from: string | null; valid_to: string | null;
@@ -170,6 +173,7 @@ interface PageClaim {
   /** Claim state (docs/design/29): the subject's canonical attribute key, the value, the effective date and where it came from. */
   attribute?: string | null; value_num?: number | null; value_text?: string | null; unit?: string | null;
   eff?: string | null; date_source?: string | null; correction?: boolean;
+  basis?: string | null; quote?: string | null; related_entities?: string[] | null;
 }
 
 /** The columns of a claim a page shows: `path` is the source that dated it (its newest), and `eff` its effective date. */
@@ -177,13 +181,13 @@ const PAGE_CLAIM_COLUMNS = `cl.id, cl.statement, cl.status, cl.kind, cl.valid_fr
        COALESCE(es.key, s.key) AS path, COALESCE(ak.canonical, cl.attribute) AS attribute, cl.value_num, cl.value_text, cl.unit,
        COALESCE(cl.effective_at, cl.event_at, cl.valid_from, cl.observed_at) AS eff,
        COALESCE(cl.date_source, CASE WHEN cl.event_at IS NOT NULL OR cl.valid_from IS NOT NULL THEN 'stated' WHEN cl.observed_at IS NOT NULL THEN 'document' END) AS date_source,
-       cl.correction`;
+       cl.correction, cl.basis, cl.quote, cl.related_entities`;
 const PAGE_CLAIM_JOINS = `LEFT JOIN scopes s ON s.id = cl.primary_scope_id LEFT JOIN scopes es ON es.id = cl.effective_scope_id
        LEFT JOIN claim_attribute_keys ak ON ak.subject_id = cl.subject_id AND ak.attribute = cl.attribute`;
 
 /** What changes a claim's line on a page. */
 function pageClaimSha(c: PageClaim): unknown[] {
-  return [c.fold_sha, c.superseded_by, c.path, c.attribute ?? null, c.value_num ?? null, c.value_text ?? null, toIso(c.eff ?? null), c.date_source ?? null];
+  return [c.fold_sha, c.superseded_by, c.path, c.attribute ?? null, c.value_num ?? null, c.value_text ?? null, toIso(c.eff ?? null), c.date_source ?? null, c.basis ?? null, c.quote ?? null];
 }
 
 /** History entries an attribute shows at most below its current value. */
@@ -212,7 +216,7 @@ const RENAME_ATTR_RE = /^(?:name|former_name|previous_name|alias|aliases|rename|
 
 const entityStub: PageGenerator = {
   kind: 'entity_stub',
-  version: 6,
+  version: 7,
   llm: false,
   mode: 'file',
   async plan(ctx, pagePath) {
@@ -228,7 +232,7 @@ const entityStub: PageGenerator = {
       if (!c) return null;
       return {
         deps: [{ kind: 'entity', id, required: true, sha: e.fold_sha }, { kind: 'entity', id: c.id, sha: c.fold_sha }],
-        inputsSha: sha16(['entity_stub@6', 'redirect', e.fold_sha, c.id]),
+        inputsSha: sha16(['entity_stub@7', 'redirect', e.fold_sha, c.id]),
         data: { entity: e, claims: [], redirect: { id: c.id, name: c.name } },
       };
     }
@@ -253,9 +257,11 @@ const entityStub: PageGenerator = {
     const mentions = await ctx.store.query<PageMention>(
       `SELECT ${PAGE_CLAIM_COLUMNS}, se.name AS subject, se.wiki_path AS subject_page
        FROM claims cl JOIN entities se ON se.id = cl.subject_id ${PAGE_CLAIM_JOINS}
-       WHERE cl.object_id = ANY($1::text[]) AND NOT (cl.subject_id = ANY($1::text[])) AND cl.tx_to IS NULL AND cl.canonical_id IS NULL AND cl.superseded_by IS NULL
-       ORDER BY eff DESC NULLS LAST, cl.tx_from DESC, cl.id LIMIT $2`,
-      [subjects, ENTITY_PAGE_LINKED],
+       WHERE (cl.object_id = ANY($1::text[]) OR cl.related_entities ?| $2::text[])
+         AND NOT (cl.subject_id = ANY($1::text[]))
+         AND cl.tx_to IS NULL AND cl.canonical_id IS NULL AND cl.superseded_by IS NULL
+       ORDER BY eff DESC NULLS LAST, cl.tx_from DESC, cl.id LIMIT $3`,
+      [subjects, [e.name, ...(Array.isArray(e.aliases) ? e.aliases.filter((a): a is string => typeof a === 'string') : [])], ENTITY_PAGE_LINKED],
     );
     // a relation's source: the document it cites (the earliest-dated that states it, then by path: the fold
     // stores it), else the same choice read from its evidence (store/temporal.ts relationSource)
@@ -291,7 +297,7 @@ const entityStub: PageGenerator = {
         ...relations.map((r) => ({ kind: 'relation' as const, id: r.id, sha: r.fold_sha })),
       ],
       inputsSha: sha16([
-        'entity_stub@6', e.fold_sha, total, subjects,
+        'entity_stub@7', e.fold_sha, total, subjects,
         claims.map(pageClaimSha),
         mentions.map((c) => [...pageClaimSha(c), c.subject, c.subject_page]),
         relations.map((r) => [r.fold_sha, r.other, r.other_page, r.path]),
@@ -325,6 +331,13 @@ const entityStub: PageGenerator = {
       return c.date_source === 'document' ? ` \`as of ${d}\`` : ` \`${d}\``;
     };
     const from = (p?: string | null) => (p ? ` — ${p}` : '');
+    const basisTag = (c: PageClaim) => (c.basis ? ` [basis: ${c.basis}]` : '');
+    const quoteTag = (c: PageClaim) => {
+      if (!c.quote) return '';
+      const cleanQuote = c.quote.replace(/\s+/g, ' ').trim();
+      if (!cleanQuote || c.statement.includes(cleanQuote)) return '';
+      return ` — “${cleanQuote}”`;
+    };
     const linked = (name: string, page: string | null) => (page ? `[[${name}]]` : name);
     const sources = new Map<string, number>();
     for (const c of claims) if (c.path) sources.set(c.path, (sources.get(c.path) ?? 0) + 1);
@@ -358,7 +371,7 @@ const entityStub: PageGenerator = {
     const stateful = (c: PageClaim) => Boolean(c.attribute) && (kindOf(c) === 'fact' || kindOf(c) === 'prediction') && (c.status === 'fact' || c.status === 'suspected');
     const series = new Map<string, PageClaim[]>();
     for (const c of claims.filter(stateful)) {
-      const key = `${kindOf(c) === 'prediction' ? 1 : 0}\u0000${c.attribute}`;
+      const key = `${kindOf(c) === 'prediction' ? 1 : 0}\u0000${c.attribute}\u0000${basisKey(c.basis)}`;
       (series.get(key) ?? series.set(key, []).get(key)!).push(c);
     }
     if (series.size > 0) {
@@ -369,10 +382,11 @@ const entityStub: PageGenerator = {
         const byDay = [...list].sort((a, b) => (toIso(b.eff ?? null) ?? '').localeCompare(toIso(a.eff ?? null) ?? ''));
         const current = byDay.filter((c) => !c.superseded_by);
         const shown = current.length ? current : byDay.slice(0, 1);
-        const label = `**${list[0].attribute}**${forecast ? ' _(plan / forecast)_' : ''}`;
+        const basisSuffix = list[0].basis ? ` [${list[0].basis}]` : '';
+        const label = `**${list[0].attribute}**${basisSuffix}${forecast ? ' _(plan / forecast)_' : ''}`;
         for (const c of shown) {
           const value = formatValue(c) || c.statement;
-          lines.push(`- ${label}: ${value}${when(c)}${c.status === 'fact' ? '' : ` \`${c.status}\``}${c.correction ? ' _(corrected)_' : ''}${from(c.path)}`);
+          lines.push(`- ${label}: ${value}${when(c)}${c.status === 'fact' ? '' : ` \`${c.status}\``}${c.correction ? ' _(corrected)_' : ''}${quoteTag(c)}${from(c.path)}`);
         }
         const past = byDay.filter((c) => !shown.includes(c));
         if (past.length > 0) {
@@ -386,7 +400,21 @@ const entityStub: PageGenerator = {
     const current = live.filter((c) => kindOf(c) === 'fact' && !happened(c));
     if (current.length > 0) {
       lines.push('', '## Facts (current)', '');
-      for (const c of current) lines.push(`- ${c.statement} \`${c.status}\`${when(c)}${from(c.path)}`);
+      for (const c of current) lines.push(`- ${c.statement}${basisTag(c)} \`${c.status}\`${when(c)}${quoteTag(c)}${from(c.path)}`);
+    }
+    const isCoupledComparison = (c: PageMention) =>
+      Boolean(c.quote) ||
+      Boolean(c.basis) ||
+      (Array.isArray(c.related_entities) && c.related_entities.length > 0) ||
+      /(?:faster|slower|higher|lower|compared|versus|\bvs\.?\b|相比|高于|低于|快\s*\d|慢\s*\d|倍)/i.test(c.statement);
+    const coupledComparisons = mentions.filter(isCoupledComparison);
+    const otherMentions = mentions.filter((c) => !isCoupledComparison(c));
+    if (coupledComparisons.length > 0) {
+      lines.push('', '## Comparisons & cross-entity terms', '');
+      for (const c of coupledComparisons) {
+        const d = day(c);
+        lines.push(`- ${d ? `${d} · ` : ''}${linked(c.subject, c.subject_page)}: ${c.statement}${basisTag(c)} \`${kindOf(c) === 'fact' ? c.status : kindOf(c)}\`${quoteTag(c)}${from(c.path)}`);
+      }
     }
     const views = live.filter((c) => kindOf(c) !== 'fact' && !happened(c));
     if (views.length > 0) {
@@ -410,9 +438,9 @@ const entityStub: PageGenerator = {
       for (const c of conflicts) lines.push(`- ${c.a}${from(c.a_path)} ⟷ ${c.b}${from(c.b_path)}${c.reason ? ` (${c.reason})` : ''}`);
       for (const c of disputed) lines.push(`- ${c.statement} \`disputed\`${from(c.path)}`);
     }
-    if (mentions.length > 0) {
+    if (otherMentions.length > 0) {
       lines.push('', '## In claims about others', '');
-      for (const c of mentions) {
+      for (const c of otherMentions) {
         const d = day(c);
         lines.push(`- ${d ? `${d} · ` : ''}${linked(c.subject, c.subject_page)}: ${c.statement} \`${kindOf(c) === 'fact' ? c.status : kindOf(c)}\`${from(c.path)}`);
       }
@@ -423,6 +451,61 @@ const entityStub: PageGenerator = {
         const other = linked(r.other, r.other_page);
         const type = r.type.replace(/_/g, ' ');
         lines.push(`- ${r.out ? `${type} → ${other}` : `${other} → ${type}`}${r.description ? `: ${r.description}` : ''}${from(r.path)}`);
+      }
+    }
+
+    // Pay-by-the-line reading economy: prepend a compact `## Current picture` (<=30 lines) on long entity pages
+    // so an agent reading the first 60 lines gets current values, conflicts/superseded flags, and a section map.
+    const rawBody = lines.join('\n');
+    const isLongPage = !redirect && (rawBody.length >= CURRENT_PICTURE_CHAR_THRESHOLD || claims.length + relations.length >= CURRENT_PICTURE_ITEM_THRESHOLD);
+    if (isLongPage) {
+      const summaryLines: string[] = ['', '## Current picture', ''];
+      const pictureBullets: string[] = [];
+      const orderedSeries = [...series.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+      for (const [, list] of orderedSeries) {
+        if (pictureBullets.length >= 12) break;
+        const byDay = [...list].sort((a, b) => (toIso(b.eff ?? null) ?? '').localeCompare(toIso(a.eff ?? null) ?? ''));
+        const latest = byDay.find((c) => !c.superseded_by) ?? byDay[0];
+        if (!latest) continue;
+        const basisPart = latest.basis ? ` [${latest.basis}]` : '';
+        const replacedCount = byDay.filter((c) => c.id !== latest.id).length;
+        const historyNote = replacedCount > 0 ? ` _(replaces ${replacedCount} earlier)_` : '';
+        pictureBullets.push(`- **${latest.attribute}**${basisPart}: ${formatValue(latest) || latest.statement}${when(latest)}${historyNote}${from(latest.path)}`);
+      }
+      if (pictureBullets.length < 12) {
+        for (const c of current) {
+          if (pictureBullets.length >= 12) break;
+          pictureBullets.push(`- ${c.statement}${basisTag(c)}${when(c)}${from(c.path)}`);
+        }
+      }
+      const flagBullets: string[] = [];
+      for (const c of conflicts.slice(0, 6)) {
+        flagBullets.push(`- CONFLICT: ${c.a}${from(c.a_path)} ⟷ ${c.b}${from(c.b_path)}`);
+      }
+      for (const c of disputed.slice(0, Math.max(0, 10 - flagBullets.length))) {
+        flagBullets.push(`- DISPUTED: ${c.statement}${from(c.path)}`);
+      }
+      const basisByAttr = new Map<string, Set<string>>();
+      for (const c of claims.filter((item) => item.attribute && item.basis && !item.superseded_by)) {
+        const set = basisByAttr.get(c.attribute!) ?? new Set<string>();
+        set.add(c.basis!);
+        basisByAttr.set(c.attribute!, set);
+      }
+      for (const [attr, bases] of basisByAttr) {
+        if (bases.size >= 2 && flagBullets.length < 10) {
+          flagBullets.push(`- BASIS DIVERGENCE on **${attr}**: ${[...bases].join(' vs ')} (non-comparable)`);
+        }
+      }
+      const sectionHeadings = lines
+        .filter((line) => line.startsWith('## '))
+        .map((line) => line.slice(3).trim());
+      summaryLines.push(...pictureBullets.slice(0, 12), ...flagBullets.slice(0, 10));
+      if (sectionHeadings.length > 0) {
+        summaryLines.push(`- _Sections below: ${sectionHeadings.join(' · ')}_`);
+      }
+      const insertAt = lines.findIndex((line) => line.startsWith('## '));
+      if (insertAt > 0) {
+        lines.splice(insertAt, 0, ...summaryLines.slice(0, 30));
       }
     }
     return {

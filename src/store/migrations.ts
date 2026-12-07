@@ -1031,7 +1031,8 @@ CREATE TABLE IF NOT EXISTS entity_namesakes (
   created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS entity_namesakes_base_idx ON entity_namesakes (base_id);
-CREATE OR REPLACE VIEW v_claims AS
+DROP VIEW IF EXISTS v_claims;
+CREATE VIEW v_claims AS
   SELECT cl.id, cl.subject_id, cl.object_id, cl.type, cl.statement, cl.status,
          cl.valid_from, cl.valid_to, cl.evidence_count, cl.tx_from,
          s.key AS source_path, cl.event_at, cl.observed_at, cl.superseded_by, cl.kind,
@@ -1119,7 +1120,8 @@ CREATE TABLE IF NOT EXISTS table_label_keys (
   reason     TEXT NOT NULL DEFAULT '',
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE OR REPLACE VIEW v_table_facts AS
+DROP VIEW IF EXISTS v_table_facts;
+CREATE VIEW v_table_facts AS
   SELECT f.id, f.source_path, f.document_id, f.subject, f.doc_period, f.table_no, f.table_line, f.table_title,
          f.line, f.source_path || '#L' || f.line AS ref, f.col, f.section, f.label,
          COALESCE(k.canonical, f.label_key) AS label_key, f.period, f.period_key, f.period_span,
@@ -1135,6 +1137,73 @@ CREATE INDEX IF NOT EXISTS entities_live_lower_name_idx
   ON entities (lower(name) text_pattern_ops) WHERE tx_to IS NULL AND canonical_id IS NULL;
 CREATE INDEX IF NOT EXISTS claims_live_dated_idx
   ON claims (COALESCE(event_at, valid_from)) WHERE tx_to IS NULL AND canonical_id IS NULL AND COALESCE(event_at, valid_from) IS NOT NULL;
+`;
+
+// v24: knowledge-wiki enhancements — explicit metric basis (prevents cross-basis supersession),
+// bounded verbatim quotes & coupled cross-entity links on claims, basis on table_facts,
+// and scope-owned open_questions queue for targeted gap resolution.
+const V24_KNOWLEDGE_WIKI = `
+ALTER TABLE claims ADD COLUMN IF NOT EXISTS basis TEXT;
+ALTER TABLE claims ADD COLUMN IF NOT EXISTS quote TEXT;
+ALTER TABLE claims ADD COLUMN IF NOT EXISTS related_entities JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE table_facts ADD COLUMN IF NOT EXISTS basis TEXT;
+
+DROP VIEW IF EXISTS v_claims;
+CREATE VIEW v_claims AS
+  SELECT cl.id, cl.subject_id, cl.object_id, cl.type, cl.statement, cl.status,
+         cl.valid_from, cl.valid_to, cl.evidence_count, cl.tx_from,
+         s.key AS source_path, cl.event_at, cl.observed_at, cl.superseded_by, cl.kind,
+         COALESCE(ak.canonical, cl.attribute) AS attribute, cl.value_num, cl.value_text, cl.unit,
+         COALESCE(cl.effective_at, cl.event_at, cl.valid_from, cl.observed_at) AS effective_at,
+         COALESCE(cl.date_source, CASE WHEN cl.event_at IS NOT NULL OR cl.valid_from IS NOT NULL THEN 'stated'
+                                       WHEN cl.observed_at IS NOT NULL THEN 'document' END) AS date_source,
+         cl.correction, COALESCE(es.key, s.key) AS effective_source_path,
+         cl.basis, cl.quote, cl.related_entities
+  FROM claims cl
+  LEFT JOIN scopes s ON s.id = cl.primary_scope_id
+  LEFT JOIN scopes es ON es.id = cl.effective_scope_id
+  LEFT JOIN claim_attribute_keys ak ON ak.subject_id = cl.subject_id AND ak.attribute = cl.attribute
+  WHERE cl.tx_to IS NULL AND cl.canonical_id IS NULL;
+
+DROP VIEW IF EXISTS v_table_facts;
+CREATE VIEW v_table_facts AS
+  SELECT f.id, f.source_path, f.document_id, f.subject, f.doc_period, f.table_no, f.table_line, f.table_title,
+         f.line, f.source_path || '#L' || f.line AS ref, f.col, f.section, f.label,
+         COALESCE(k.canonical, f.label_key) AS label_key, f.period, f.period_key, f.period_span,
+         f.value_num, f.value_text, f.unit, f.scale, f.scale_factor,
+         f.value_num * f.scale_factor AS value_scaled, f.parser, f.confidence, f.tx_from,
+         f.basis
+  FROM table_facts f LEFT JOIN table_label_keys k ON k.label_key = f.label_key;
+
+CREATE TABLE IF NOT EXISTS open_questions (
+  id              TEXT PRIMARY KEY,
+  scope_id        TEXT NOT NULL REFERENCES scopes(id) ON DELETE CASCADE,
+  document_id     TEXT,
+  source_path     TEXT NOT NULL,
+  entity_id       TEXT,
+  entity_name     TEXT,
+  question        TEXT NOT NULL,
+  category        TEXT NOT NULL DEFAULT 'other',
+  priority        REAL NOT NULL DEFAULT 0.5,
+  status          TEXT NOT NULL DEFAULT 'open',
+  resolution      TEXT,
+  resolved_target TEXT,
+  needed_doc      TEXT,
+  tx_from         TIMESTAMPTZ NOT NULL DEFAULT now(),
+  tx_to           TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS open_questions_status_idx
+  ON open_questions (status, priority DESC) WHERE tx_to IS NULL;
+CREATE INDEX IF NOT EXISTS open_questions_scope_idx
+  ON open_questions (scope_id) WHERE tx_to IS NULL;
+CREATE INDEX IF NOT EXISTS open_questions_entity_idx
+  ON open_questions (entity_id) WHERE tx_to IS NULL AND entity_id IS NOT NULL;
+
+CREATE OR REPLACE VIEW v_open_questions AS
+  SELECT q.id, q.source_path, q.entity_id, q.entity_name, q.question, q.category,
+         q.priority, q.status, q.resolution, q.resolved_target, q.needed_doc, q.tx_from
+  FROM open_questions q
+  WHERE q.tx_to IS NULL;
 `;
 
 export const MIGRATIONS: Migration[] = [
@@ -1178,6 +1247,7 @@ export const MIGRATIONS: Migration[] = [
   { version: 21, name: 'claim-rekey', up: async (q) => execScript(q, V21_CLAIM_REKEY) },
   { version: 22, name: 'table-facts', up: async (q) => execScript(q, V22_TABLE_FACTS) },
   { version: 23, name: 'corpus-query-indexes', up: async (q) => execScript(q, V23_CORPUS_INDEXES) },
+  { version: 24, name: 'knowledge-wiki', up: async (q) => execScript(q, V24_KNOWLEDGE_WIKI) },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

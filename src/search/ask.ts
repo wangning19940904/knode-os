@@ -1,6 +1,8 @@
 import { defaultAskRouterConfig, KnodeConfig } from '../config.js';
 import { EmbeddingProvider } from '../ingest/embeddings.js';
 import { LlmClient } from '../llm/client.js';
+import { QUERY_ABSENCE_RULE, UNTRUSTED_DATA_GUARD } from '../llm/safety.js';
+import { corpusCoverageSummary, formatCoverageNote } from '../store/coverage.js';
 import { Store, toVectorLiteral, VECTOR_TYPE } from '../store/db.js';
 import { ClaimItem, SearchResult } from '../types.js';
 import { graphSearch } from '../graph/query.js';
@@ -82,6 +84,8 @@ Rules:
 - Answer every part of the question the context supports. Say "not in the knowledge base" only of a part for which no chunk or fact states the answer or what it can be computed from; one missing part does not make the rest unanswerable.
 - Never guess: a value that is neither stated nor computable from the context is missing, whatever you know otherwise — do not fill it from memory or from another company's, period's or document's figure, and do not present an estimate as the value.
 - If the context is contradictory, say so and give each side with its source.
+${QUERY_ABSENCE_RULE}
+- ${UNTRUSTED_DATA_GUARD}
 - End with a JSON line: {"citations":[n,...],"gaps":["what the knowledge base is missing to answer better", ...]} (gaps may be empty).`;
 
 /** The rule an enumerated answer adds: the facts are the whole match, and the counts are over it. */
@@ -651,7 +655,11 @@ async function compose(env: RouteEnv, firstContexts: SearchResult[], firstRanked
   );
   // a set asked for and left uncomputed for time is said, in the prompt, the route and the gaps
   const overBudget = !computed && env.spent.ms !== undefined ? (env.spent as Required<SpentBudget>) : null;
-  const extra = `${counts}${computed ? renderComputed(computed) : overBudget ? renderOverBudget(overBudget) : ''}${methodHintBlock}`;
+  const coverageNote = formatCoverageNote(await corpusCoverageSummary(env.store).catch(() => ({
+    totalDocs: 0, indexedDocs: 0, pendingDocs: 0, errorDocs: 0, extractedDocs: 0, unextractedDocs: 0, sampleIncomplete: [],
+  })));
+  const coverageBlock = coverageNote ? `\n\n# Coverage\n${coverageNote}` : '';
+  const extra = `${counts}${computed ? renderComputed(computed) : overBudget ? renderOverBudget(overBudget) : ''}${methodHintBlock}${coverageBlock}`;
   const route: AskRoute = computed
     ? { ...routed, computed: { op: computed.op, scope: computed.scope, matched: computed.matched, items: computed.items, rows: setRows.length, ms: computed.ms } }
     : overBudget ? { ...routed, computedSkipped: { why: 'over its time budget', ...overBudget } } : routed;

@@ -297,7 +297,7 @@ async function disposeTree(
   // capabilities, their locators and their notes are scope-owned: closing
   // them here is what retires a source's query surface along with the source;
   // so are a page's citations, which then stop listing it on the files it cited
-  for (const table of ['capabilities', 'capability_notes', 'locators', 'citations']) {
+  for (const table of ['capabilities', 'capability_notes', 'locators', 'citations', 'open_questions']) {
     await q.query(`UPDATE ${table} SET tx_to = $2::timestamptz WHERE scope_id = $1 AND tx_to IS NULL`, [scopeId, txTime]);
   }
   // table facts are read from the document's text alone, so they keep no history of their own: the

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { AppContext } from '../context.js';
 import { safePath, writeFileText } from '../fs/files.js';
+import { redactSecrets } from '../llm/safety.js';
 import { recordOrigin } from '../fs/sidecar.js';
 import { sync } from '../ingest/sync.js';
 import type { AskResult } from '../search/ask.js';
@@ -190,7 +191,9 @@ export async function writeBack(ctx: Pick<AppContext, 'store' | 'config' | 'data
   const verified = checks.length > 0 && checks.every((c) => c.ok);
   const mode: LearnedPage['mode'] = cfg.autoAccept && verified ? 'auto' : 'review';
   const rel = learnedPathFor(question);
-  const content = renderLearnedPage({ path: rel, question, answer: input.answer, origin: input.origin, mode, checks, facts, at: new Date().toISOString() }, cfg.factSink);
+  const safeQuestion = redactSecrets(question).text;
+  const safeAnswer = redactSecrets(input.answer).text;
+  const content = renderLearnedPage({ path: rel, question: safeQuestion, answer: safeAnswer, origin: input.origin, mode, checks, facts, at: new Date().toISOString() }, cfg.factSink);
   const id = learnSuggestionId(rel);
 
   if (mode === 'auto') {

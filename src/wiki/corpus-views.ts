@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { basisKey, formatValue } from '../graph/claim-state.js';
 import { okfGenerated } from '../okf/index.js';
 import { excerptOf, lastOpener } from '../search/excerpts.js';
 import { gramQuery, MATCH_INDEXES, matchIndexReady, phraseGrams, termGrams } from '../store/grams.js';
@@ -32,7 +33,7 @@ import { sha16 } from '../digest.js';
  * ./pages.ts, which registers them: ./corpus.ts creates and refreshes them.
  */
 
-export type CorpusPageKind = 'mentions' | 'mentions_index' | 'timeline' | 'timelines_index' | 'disagreements' | 'disagreements_index';
+export type CorpusPageKind = 'mentions' | 'mentions_index' | 'timeline' | 'timelines_index' | 'disagreements' | 'disagreements_index' | 'escalations';
 
 const meta = (view: CorpusPageKind, inputs: Record<string, string[]>) => ({ view, inputs });
 const oneLine = (s: string) => s.replace(/\s+/g, ' ').trim();
@@ -736,6 +737,249 @@ const disagreementsIndex: PageGenerator = {
   },
 };
 
+export type EscalationKind = 'conflict' | 'basis_divergence' | 'intra_doc_inconsistency' | 'open_gap';
+
+export interface EscalationItem {
+  id: string;
+  kind: EscalationKind;
+  score: number;
+  subject: string;
+  subjectPage: string | null;
+  title: string;
+  why: string;
+  details: string[];
+  sources: string[];
+  claimDeps: { id: string; sha: string }[];
+}
+
+const ESCALATION_DIGEST_CAP = 40;
+const ESCALATION_TOTAL_CAP = 120;
+
+export async function collectEscalations(store: Store): Promise<EscalationItem[]> {
+  const [allDisagreements, metricRows, openGaps] = await Promise.all([
+    disagreements(store),
+    store.query<{
+      id: string;
+      subject_id: string;
+      subject: string;
+      subject_page: string | null;
+      attribute: string;
+      basis: string | null;
+      value_num: number;
+      value_text: string | null;
+      unit: string | null;
+      statement: string;
+      primary_scope_id: string | null;
+      source_path: string | null;
+      fold_sha: string;
+      eff: string | Date | null;
+    }>(
+      `SELECT cl.id, COALESCE(se.canonical_id, cl.subject_id) AS subject_id, se.name AS subject, se.wiki_path AS subject_page,
+              COALESCE(ak.canonical, cl.attribute) AS attribute, cl.basis, cl.value_num, cl.value_text, cl.unit, cl.statement,
+              cl.primary_scope_id, COALESCE(es.key, s.key) AS source_path, cl.fold_sha,
+              COALESCE(cl.effective_at, cl.event_at, cl.valid_from, cl.observed_at) AS eff
+       FROM claims cl
+       JOIN entities se ON se.id = cl.subject_id
+       LEFT JOIN scopes s ON s.id = cl.primary_scope_id
+       LEFT JOIN scopes es ON es.id = cl.effective_scope_id
+       LEFT JOIN claim_attribute_keys ak ON ak.subject_id = cl.subject_id AND ak.attribute = cl.attribute
+       WHERE cl.tx_to IS NULL AND cl.canonical_id IS NULL AND cl.superseded_by IS NULL
+         AND cl.attribute IS NOT NULL AND cl.value_num IS NOT NULL AND cl.status IN ('fact', 'suspected') AND cl.kind = 'fact'
+       ORDER BY se.name, attribute, cl.id`,
+    ),
+    store.query<{
+      id: string;
+      source_path: string;
+      entity_name: string | null;
+      entity_wiki: string | null;
+      question: string;
+      category: string;
+      priority: number;
+      status: string;
+      needed_doc: string | null;
+    }>(
+      `SELECT q.id, q.source_path, COALESCE(e.name, q.entity_name, 'General') AS entity_name, e.wiki_path AS entity_wiki,
+              q.question, q.category, q.priority, q.status, q.needed_doc
+       FROM open_questions q
+       LEFT JOIN entities e ON e.id = q.entity_id AND e.tx_to IS NULL
+       WHERE q.tx_to IS NULL AND (q.status = 'unresolvable' OR (q.status = 'open' AND q.priority >= 0.7))
+       ORDER BY (CASE WHEN q.status = 'unresolvable' THEN 1 ELSE 0 END) DESC, q.priority DESC, q.id
+       LIMIT 60`,
+    ),
+  ]);
+
+  const items: EscalationItem[] = [];
+
+  for (const d of allDisagreements) {
+    const sources = [d.a_path, d.b_path].filter((p): p is string => Boolean(p));
+    items.push({
+      id: `conflict:${d.a_id}:${d.b_id ?? ''}`,
+      kind: 'conflict',
+      score: d.kind === 'conflict' ? 1.0 : 0.88,
+      subject: d.subject,
+      subjectPage: d.subject_page,
+      title: d.kind === 'conflict'
+        ? `Conflicting claims on ${d.subject}`
+        : `Disputed claim on ${d.subject}`,
+      why: d.reason ? oneLine(d.reason) : 'Two sources state incompatible facts or a claim is explicitly disputed.',
+      details: d.kind === 'conflict'
+        ? [`Side A: ${oneLine(d.a)}${from(d.a_path)}`, `Side B: ${oneLine(d.b ?? '')}${from(d.b_path)}`]
+        : [`Disputed: ${oneLine(d.a)}${from(d.a_path)}`],
+      sources,
+      claimDeps: [
+        { id: d.a_id, sha: d.a_sha },
+        ...(d.b_id && d.b_sha ? [{ id: d.b_id, sha: d.b_sha }] : []),
+      ],
+    });
+  }
+
+  // Group live numeric claims by (subject_id, attribute) to surface cross-basis divergences and intra-doc inconsistencies
+  const bySubjectAttr = new Map<string, typeof metricRows>();
+  for (const row of metricRows) {
+    const key = `${row.subject_id}\u0000${row.attribute}`;
+    (bySubjectAttr.get(key) ?? bySubjectAttr.set(key, []).get(key)!).push(row);
+  }
+  for (const rows of bySubjectAttr.values()) {
+    if (rows.length < 2) continue;
+    const byBasis = new Map<string, typeof rows>();
+    for (const row of rows) {
+      const bk = basisKey(row.basis);
+      (byBasis.get(bk) ?? byBasis.set(bk, []).get(bk)!).push(row);
+    }
+    // 1) Cross-basis divergence: two distinct non-empty bases for the same subject + attribute with different figures
+    const namedBases = [...byBasis.entries()].filter(([bk]) => bk.length > 0);
+    if (namedBases.length >= 2) {
+      const reps = namedBases.map(([, list]) => list[0]);
+      const distinctVals = new Set(reps.map((r) => r.value_num));
+      if (distinctVals.size >= 2) {
+        const first = reps[0];
+        items.push({
+          id: `basis:${first.subject_id}:${first.attribute}`,
+          kind: 'basis_divergence',
+          score: 0.92,
+          subject: first.subject,
+          subjectPage: first.subject_page,
+          title: `${first.attribute} differs across accounting/calculation bases (${reps.map((r) => r.basis).join(' vs ')})`,
+          why: 'Figures computed under different definitions are non-comparable and must not be merged or averaged.',
+          details: reps.map((r) => `${r.basis}: ${formatValue(r) || r.statement}${r.eff ? ` (${toDateString(r.eff)})` : ''}${from(r.source_path)}`),
+          sources: [...new Set(reps.map((r) => r.source_path).filter((p): p is string => Boolean(p)))],
+          claimDeps: reps.map((r) => ({ id: r.id, sha: r.fold_sha })),
+        });
+      }
+    }
+    // 2) Intra-document inconsistency: same subject + attribute + basis + document with conflicting numeric values
+    const byDocBasis = new Map<string, typeof rows>();
+    for (const row of rows) {
+      if (!row.source_path) continue;
+      const key = `${row.source_path}\u0000${basisKey(row.basis)}`;
+      (byDocBasis.get(key) ?? byDocBasis.set(key, []).get(key)!).push(row);
+    }
+    for (const list of byDocBasis.values()) {
+      if (list.length < 2) continue;
+      const uniqueByVal = new Map<number, (typeof list)[0]>();
+      for (const r of list) {
+        if (!uniqueByVal.has(r.value_num)) uniqueByVal.set(r.value_num, r);
+      }
+      if (uniqueByVal.size < 2) continue;
+      const pair = [...uniqueByVal.values()].slice(0, 3);
+      const first = pair[0];
+      items.push({
+        id: `intradoc:${first.subject_id}:${first.attribute}:${first.source_path}`,
+        kind: 'intra_doc_inconsistency',
+        score: 0.85,
+        subject: first.subject,
+        subjectPage: first.subject_page,
+        title: `Intra-document discrepancy on ${first.subject} ${first.attribute} in ${first.source_path}`,
+        why: 'One source document states multiple distinct values for the same metric under the same basis.',
+        details: pair.map((r) => `${formatValue(r) || oneLine(r.statement)}${r.basis ? ` [${r.basis}]` : ''}${from(r.source_path)}`),
+        sources: first.source_path ? [first.source_path] : [],
+        claimDeps: pair.map((r) => ({ id: r.id, sha: r.fold_sha })),
+      });
+    }
+  }
+
+  for (const gap of openGaps) {
+    const statusLabel = gap.status === 'unresolvable' ? 'CONFIRMED UNRESOLVABLE' : 'OPEN GAP';
+    items.push({
+      id: `gap:${gap.id}`,
+      kind: 'open_gap',
+      score: Number(((gap.status === 'unresolvable' ? 0.8 : 0.5) + Math.min(1, Math.max(0, gap.priority)) * 0.3).toFixed(3)),
+      subject: gap.entity_name ?? 'General',
+      subjectPage: gap.entity_wiki,
+      title: `[${statusLabel}] ${oneLine(gap.question)}`,
+      why: gap.needed_doc ? `Needed document: ${gap.needed_doc}` : `Unresolved ${gap.category} gap flagged during extraction.`,
+      details: [`Question (${gap.category}, priority ${gap.priority.toFixed(2)}): ${oneLine(gap.question)}${from(gap.source_path)}`],
+      sources: [gap.source_path],
+      claimDeps: [],
+    });
+  }
+
+  return items
+    .sort((a, b) => b.score - a.score || a.subject.localeCompare(b.subject) || a.id.localeCompare(b.id))
+    .slice(0, ESCALATION_TOTAL_CAP);
+}
+
+const escalationsPage: PageGenerator = {
+  kind: 'escalations',
+  version: 1,
+  llm: false,
+  mode: 'file',
+  async plan(ctx) {
+    const items = await collectEscalations(ctx.store);
+    if (items.length === 0) return null;
+    const depMap = new Map<string, string>();
+    for (const item of items) {
+      for (const d of item.claimDeps) depMap.set(d.id, d.sha);
+    }
+    const sig = sha16(items.map((item) => [item.id, item.kind, item.score, item.title, item.why, item.details]));
+    return {
+      deps: [
+        { kind: 'set', id: 'escalations', sha: sig },
+        ...[...depMap.entries()].map(([id, sha]) => ({ kind: 'claim' as const, id, sha })),
+      ],
+      inputsSha: sha16(['escalations@1', sig]),
+      data: { items },
+    };
+  },
+  async render(_ctx, _pagePath, plan) {
+    const items = plan.data.items as EscalationItem[];
+    const lines = [
+      '# Escalations & Red Flags',
+      '',
+      `_${items.length} ranked ${items.length === 1 ? 'item' : 'items'} requiring attention: source conflicts, cross-basis metric divergences, intra-document discrepancies, and high-priority unresolved gaps. Read the Digest first; open Details below only for items relevant to your question._`,
+      '',
+      '## Digest',
+      '',
+    ];
+    items.slice(0, ESCALATION_DIGEST_CAP).forEach((item, idx) => {
+      const entityRef = item.subjectPage ? `[[${item.subject}]]` : item.subject;
+      const src = item.sources.length ? ` (${item.sources.slice(0, 2).join(', ')})` : '';
+      lines.push(`${idx + 1}. \`${item.kind}\` **${entityRef}** — ${oneLine(item.title)}${src}`);
+    });
+    if (items.length > ESCALATION_DIGEST_CAP) {
+      lines.push(`- _…and ${items.length - ESCALATION_DIGEST_CAP} lower-priority items below._`);
+    }
+    lines.push('', '## Details', '');
+    items.forEach((item, idx) => {
+      const entityRef = item.subjectPage ? `[[${item.subject}]]` : item.subject;
+      lines.push(`### ${idx + 1}. [${item.kind}] ${entityRef} — ${oneLine(item.title)}`, '');
+      lines.push(`- **Why it matters:** ${oneLine(item.why)}`);
+      for (const detail of item.details) lines.push(`- ${detail}`);
+      lines.push('');
+    });
+    return {
+      frontmatter: {
+        title: 'Escalations & Red Flags',
+        type: 'escalations',
+        description: 'Ranked list of conflicts, cross-basis metric divergences, intra-document inconsistencies, and unresolved gaps.',
+        generated: okfGenerated('knode-os/escalations'),
+        knode: meta('escalations', { items: [String(items.length)] }),
+      },
+      regions: { body: lines.join('\n').trimEnd() },
+    };
+  },
+};
+
 export const CORPUS_GENERATORS: Record<CorpusPageKind, PageGenerator> = {
   mentions,
   mentions_index: mentionsIndex,
@@ -743,4 +987,5 @@ export const CORPUS_GENERATORS: Record<CorpusPageKind, PageGenerator> = {
   timelines_index: timelinesIndex,
   disagreements: disagreementsPage,
   disagreements_index: disagreementsIndex,
+  escalations: escalationsPage,
 };

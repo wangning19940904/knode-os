@@ -8,10 +8,13 @@ import {
   claimId,
   ExtractedEntity,
   normalizeClaimType,
+  OPEN_QUESTION_CATEGORIES,
+  OpenQuestionCategory,
   readingWeek,
   relationId,
   slugify,
 } from '../graph/store.js';
+import { normalizeBasis } from '../graph/claim-state.js';
 import type { PlannedCitation } from '../graph/citations.js';
 import type { TableFact } from '../tables/parse.js';
 import { entityTypeIds, loadOntology, normalizePredicate, Ontology, relationSpec } from '../graph/ontology.js';
@@ -339,6 +342,9 @@ export class ScopeWriter {
       unit?: string | null;
       /** The claim corrects an earlier report. */
       correction?: boolean;
+      basis?: string | null;
+      quote?: string | null;
+      relatedEntities?: string[] | null;
       extractor: string;
       segmentId?: string | null;
       weight?: number;
@@ -357,6 +363,11 @@ export class ScopeWriter {
        VALUES ($1, $2, NULL, $3, $4, $5, $6, $7::timestamptz, $8::timestamptz, $9::timestamptz) ON CONFLICT (id) DO NOTHING`,
       [id, subjectId, type, statement, status, kind, validFrom, validTo, this.txTime],
     );
+    const basis = normalizeBasis(c.basis);
+    const quote = typeof c.quote === 'string' && c.quote.trim() ? c.quote.trim().slice(0, 240) : null;
+    const relatedEntities = Array.isArray(c.relatedEntities)
+      ? [...new Set(c.relatedEntities.map((name) => name.trim()).filter(Boolean))].slice(0, 8)
+      : [];
     const added = await this.addEvidence('claim', id, c.extractor, c.weight ?? 1, c.segmentId ?? null, {
       type,
       status,
@@ -371,6 +382,9 @@ export class ScopeWriter {
       ...(c.dateSource ? { date_source: c.dateSource } : {}),
       ...(c.attribute ? { attribute: c.attribute, value_num: c.valueNum ?? null, value_text: c.valueText ?? null, unit: c.unit ?? null } : {}),
       ...(c.correction ? { correction: true } : {}),
+      ...(basis ? { basis } : {}),
+      ...(quote ? { quote } : {}),
+      ...(relatedEntities.length ? { related_entities: relatedEntities } : {}),
     });
     if (added) this.stats.claims++;
     this.touched.claims.add(id);
@@ -634,26 +648,54 @@ export class ScopeWriter {
    * it on replace or dispose. Batched, because a report has hundreds of cells.
    */
   async tableFacts(document: { id: string; path: string; subject: string | null; docPeriod: string | null }, rows: TableFact[]): Promise<void> {
-    const cols = 24;
+    const cols = 25;
     for (let i = 0; i < rows.length; i += TABLE_FACT_BATCH) {
       const params: unknown[] = [];
       const tuples = rows.slice(i, i + TABLE_FACT_BATCH).map((f) => {
         const at = params.push(
           this.scope.id, document.id, document.path, document.subject, document.docPeriod, f.tableNo, f.tableLine, f.tableTitle,
           f.line, f.col, f.section, f.label, f.labelKey, f.period, f.periodKey, f.periodSpan,
-          f.valueNum, f.valueText, f.unit, f.scale, f.scaleFactor, f.parser, f.confidence, this.txTime,
+          f.valueNum, f.valueText, f.unit, f.scale, f.scaleFactor, f.parser, f.confidence, f.basis ?? null, this.txTime,
         ) - cols;
         return `(${Array.from({ length: cols - 1 }, (_, k) => `$${at + k + 1}`).join(', ')}, $${at + cols}::timestamptz)`;
       });
       await this.q.query(
         `INSERT INTO table_facts (scope_id, document_id, source_path, subject, doc_period, table_no, table_line, table_title,
            line, col, section, label, label_key, period, period_key, period_span,
-           value_num, value_text, unit, scale, scale_factor, parser, confidence, tx_from)
+           value_num, value_text, unit, scale, scale_factor, parser, confidence, basis, tx_from)
          VALUES ${tuples.join(', ')}`,
         params,
       );
     }
     this.stats.tableFacts = (this.stats.tableFacts ?? 0) + rows.length;
+  }
+
+  async openQuestions(
+    document: { id?: string | null; path: string },
+    rows: { question: string; entityId?: string | null; entityName?: string | null; category?: OpenQuestionCategory | string | null; priority?: number | null; neededDoc?: string | null }[],
+  ): Promise<number> {
+    let inserted = 0;
+    for (const row of rows) {
+      const question = row.question.trim();
+      if (!question) continue;
+      const category = (OPEN_QUESTION_CATEGORIES as readonly string[]).includes(row.category ?? '') ? row.category! : 'other';
+      const priority = typeof row.priority === 'number' && Number.isFinite(row.priority) ? Math.max(0, Math.min(1, row.priority)) : 0.5;
+      const id = crypto.createHash('sha256').update(`${this.scope.id}|${document.path}|${question.toLowerCase()}`).digest('hex').slice(0, 16);
+      await this.q.query(
+        `INSERT INTO open_questions (id, scope_id, document_id, source_path, entity_id, entity_name, question, category, priority, status, needed_doc, tx_from, tx_to)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'open', $10, $11::timestamptz, NULL)
+         ON CONFLICT (id) DO UPDATE SET
+           scope_id = EXCLUDED.scope_id,
+           entity_id = COALESCE(EXCLUDED.entity_id, open_questions.entity_id),
+           entity_name = COALESCE(EXCLUDED.entity_name, open_questions.entity_name),
+           priority = GREATEST(open_questions.priority, EXCLUDED.priority),
+           needed_doc = COALESCE(EXCLUDED.needed_doc, open_questions.needed_doc),
+           tx_to = NULL`,
+        [id, this.scope.id, document.id ?? null, document.path, row.entityId ?? null, row.entityName ?? null, question, category, priority, row.neededDoc ?? null, this.txTime],
+      );
+      inserted += 1;
+    }
+    return inserted;
   }
 
   /** Queue the document for tier-1 extraction; `segments` is how many extraction calls it will take (progress only). */

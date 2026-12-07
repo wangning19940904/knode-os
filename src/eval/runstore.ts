@@ -51,7 +51,7 @@ export interface RunMeta {
   packs: string[];
   systems: string[];
   suites: string[];
-  model: { connection: string; label: string; buildEffort: string; answerEffort: string; agents?: string };
+  model: { connection: string; label: string; buildEffort: string; answerEffort: string; agents?: string; systemModels?: Record<string, string> };
   /**
    * The judge: its connection and label as the command line gave them; `served`, the model its replies name
    * (src/eval/judge-identity.ts), set by the first that names one; `unnamed`, replies that named none.

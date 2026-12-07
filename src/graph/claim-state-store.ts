@@ -1,7 +1,7 @@
 import { breather } from '../pool.js';
 import { Store } from '../store/db.js';
 import { EvidenceAtRow, foldClaimEvidence, groupBy, toDateString, toIso } from '../store/temporal.js';
-import { CLAIM_STATE_VERSION, isTextKey, sameValue, seriesObject, settleSeriesObjects, statementObject, subjectSpellingsOf, unifyAttributeKeys } from './claim-state.js';
+import { basisKey, CLAIM_STATE_VERSION, isTextKey, sameValue, seriesObject, settleSeriesObjects, statementObject, subjectSpellingsOf, unifyAttributeKeys } from './claim-state.js';
 import { packSubjectBatches } from './subject-batches.js';
 import { alikeWording, wordingOf } from './wording.js';
 
@@ -159,6 +159,7 @@ export interface StateRow {
   value_num: number | null;
   value_text: string | null;
   unit: string | null;
+  basis?: string | null;
   eff: string | Date | null;
   valid_to: string | Date | null;
   correction: boolean;
@@ -256,7 +257,7 @@ export async function supersedeByAttribute(store: Store, opts: { claimsPerBatch?
     await pause();
     const rows = await store.query<StateRow>(
       `SELECT c.id, COALESCE(se.canonical_id, c.subject_id) AS subject, COALESCE(ak.canonical, c.attribute) AS attribute,
-              COALESCE(oe.canonical_id, c.object_id) AS object_id, oe.name AS object_name, oe.type AS object_type, c.statement, c.kind, c.value_num, c.value_text, c.unit,
+              COALESCE(oe.canonical_id, c.object_id) AS object_id, oe.name AS object_name, oe.type AS object_type, c.statement, c.kind, c.value_num, c.value_text, c.unit, c.basis,
               COALESCE(c.effective_at, c.event_at, c.valid_from, c.observed_at) AS eff, c.valid_to, c.correction, c.superseded_by, c.tx_from
        FROM claims c
        JOIN entities se ON se.id = c.subject_id
@@ -279,7 +280,7 @@ export async function supersedeByAttribute(store: Store, opts: { claimsPerBatch?
       const keys = seriesKeyObjects(list, spellings.get(subject) ?? []);
       list.forEach((r, i) => keyOf.set(r.id, keys[i]));
     }
-    for (const series of groupBy(rows, (r) => `${r.subject}\u0000${r.attribute}\u0000${keyOf.get(r.id)}\u0000${r.kind}`).values()) {
+    for (const series of groupBy(rows, (r) => `${r.subject}\u0000${r.attribute}\u0000${keyOf.get(r.id)}\u0000${r.kind}\u0000${basisKey(r.basis)}`).values()) {
       await pause();
       const want = seriesSupersession(series);
       for (const r of series) {

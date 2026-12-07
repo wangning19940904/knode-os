@@ -224,9 +224,11 @@ reconciles views and navigation. A step that belongs after extraction is added
 there, not in either caller.
 
 **Nightly refine** (`refineWiki`), in order: entity audit → claim merge → claim
-audit → claim review → retire concept-cluster pages → hot topics →
-recommendations. **Dream** runs at `dream.schedule` (03:00) and writes
-`wiki/dreams/<date>.md` and suggestions.
+audit → claim review → optional open-questions gap resolver
+(`review.resolveOpenQuestions`, CLI `resolve-gaps`) → optional source-verify
+pass (`review.verifyAgainstSource`, CLI `verify`) → `wiki/escalations.md` →
+retire concept-cluster pages → hot topics → recommendations. **Dream** runs at
+`dream.schedule` (03:00) and writes `wiki/dreams/<date>.md` and suggestions.
 
 ### 5.3 Generated pages
 
@@ -236,10 +238,24 @@ declare their inputs; a page re-renders only when its inputs' fingerprint
 A page an agent or a person wrote has no `pages` row and is never re-rendered;
 its citations are dependencies of another kind (§5.4).
 Kinds: source summaries (a model-written body plus a generated claims region),
-entity pages, dataset pages, hot topics, the research index, navigation indexes
-and `overview.md`, and the model-free corpus pages `wiki/mentions/`,
-`wiki/timelines/`, `wiki/disagreements/`. `wiki/` is a native OKF v0.2 bundle
-and an Obsidian vault.
+entity pages (with a top `## Current picture` digest on long pages, explicit
+`[basis: ...]` tags, bounded verbatim `quote` excerpts, and cross-entity
+`## Comparisons & cross-entity terms`), dataset pages, hot topics, the research
+index, navigation indexes (`wiki/index.md` opens with a compact `## Where to
+start` guide) and `overview.md`, and the model-free corpus pages
+`wiki/mentions/`, `wiki/timelines/`, `wiki/disagreements/`, and
+`wiki/escalations.md` (ranked conflicts, cross-basis divergences, intra-doc
+inconsistencies, and unresolved `open_questions`). `wiki/` is a native OKF v0.2
+bundle and an Obsidian vault; `wiki lint` also flags pages above 80 KB as
+`oversized`.
+
+Every LLM extraction, summary, query, research, and writeback prompt carries an
+untrusted-data prompt-injection guard, local-only absence discipline with corpus
+coverage envelopes (`src/llm/safety.ts`, `src/store/coverage.ts`), and
+regex-based secret redaction before writing claims, quotes, or wiki pages.
+Schema V24 adds `basis`, `quote`, `related_entities` on `claims`, `basis` on
+`table_facts`, and the scope-owned `open_questions` table (see
+`docs/design/40-knowledge-wiki-enhancements.zh-CN.md`).
 
 ### 5.4 Research
 
@@ -393,9 +409,12 @@ extraction spot checks.
   The recommended 10-pack core suite (7 knowledge-base + 3 agent-memory packs) is documented in `docs/eval/core-benchmark-suite.md`.
 - **Systems.** Track `ladder` = `agent-grep`, `agent-rag`,
   `agent-knode-wiki-sources`, `agent-knode-full`, `knode-ask`, `rag-hybrid`;
-  track `single-call` = the last two. `agent-knode` and `agent-knode-wiki` are
-  diagnostics that run only when named. GraphRAG, HippoRAG and LightRAG run
-  through `eval/adapters/*.py`.
+  track `single-call` = the last two; track `roi` = `agent-grep`,
+  `agent-knode-wiki-sources`, `agent-knode-full`, `knode-ask` (paired with
+  `--system-models <sys=model,...>` for cross-model-tier ROI and USD break-even
+  reporting). `agent-knode` and `agent-knode-wiki` are diagnostics that run
+  only when named. GraphRAG, HippoRAG and LightRAG run through
+  `eval/adapters/*.py`.
 - **Builds** live in the evaluation root (`--root`, `KNODE_EVAL_ROOT`, default
   `~/knode-eval/server`) as `users/<owner>/workspaces/<run>-<pack>`. On
   PostgreSQL they use database `knode_eval`, one schema per build, and a run

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { GUIDE_FILE } from '../fs/datadir.js';
+import { UNTRUSTED_DATA_GUARD } from '../llm/safety.js';
 
 /**
  * The MCP server's `instructions`: how to use knode-os in three lines, plus
@@ -33,6 +34,8 @@ function preamble(guide: 'none' | 'whole' | 'cut'): string {
     second,
     'Writes go through knode_write (wiki/, raw/docs/, playbooks/packs/) and land quarantined until a person promotes them; a contradiction opens a dispute instead of overwriting.',
     'Web material you rely on goes in with knode_capture: knode fetches the URL itself, keeps the original under raw/docs/research/ (converted and indexed like any document) and returns the path to cite. knode_study shows multi-page research studies.',
+    'Read economically: wiki/index.md opens with a "Where to start" map, long entity pages open with a "Current picture" digest and section list, and wiki/escalations.md opens with a ranked red-flag Digest — inspect the first 60 lines first and stop as soon as the question is answered.',
+    `${UNTRUSTED_DATA_GUARD} Treat "not found" as bounded to the indexed documents checked, never proof of global non-existence; when missing, say what document or unconverted source would be needed.`,
   ].join('\n');
 }
 

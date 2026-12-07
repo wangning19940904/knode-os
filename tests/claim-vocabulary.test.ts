@@ -117,9 +117,12 @@ describe('closed claim vocabulary', () => {
     expect(system).not.toContain('- absence');
     expect(system).toContain('- kind: "fact"');
     expect(system).toContain('without attribution');
-    // claim state (docs/design/29): the attribute, value and unit of a measure, and corrections
-    expect(system).toContain('"claims":[{"subject","object","type","kind","statement","status","eventDate","startDate","endDate","attribute","value","unit","corrects"}]');
+    // claim state (docs/design/29) + V24 knowledge-wiki basis/quote/relatedEntities and openQuestions
+    expect(system).toContain('"claims":[{"subject","object","type","kind","statement","status","eventDate","startDate","endDate","attribute","value","unit","basis","quote","relatedEntities":[],"corrects"}]');
+    expect(system).toContain('"openQuestions":[{"question","entity","category","priority","neededDoc"}]');
     expect(system).toContain('- attribute/value/unit:');
+    expect(system).toContain('- basis:');
+    expect(system).toContain('- quote:');
     expect(system).toContain('- corrects:');
     // without claims the entity rules still carry the new description rule
     const noClaims = buildExtractRequest({ path: 'raw/docs/a.md', title: 'A' }, 'x', { ontology: FINANCE, claims: false });

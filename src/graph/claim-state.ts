@@ -560,6 +560,44 @@ function bigrams(s: string): Set<string> {
   return out;
 }
 
+const BASIS_ALIASES: readonly [RegExp, string][] = [
+  [/\bcredit\s+agreement\b/i, 'Credit Agreement'],
+  [/\bnon[-\s]?gaap\b|非公认会计准则|非\s*gaap/i, 'Non-GAAP'],
+  [/\bpro[-\s]?forma\b|备考/i, 'Pro Forma'],
+  [/\badjusted\b|经调整/i, 'Adjusted'],
+  [/\bifrs\b|国际财务报告准则/i, 'IFRS'],
+  [/\b(?:us\s+)?gaap\b|公认会计准则/i, 'GAAP'],
+  [/扣除非经常性损益|扣非/i, '扣非'],
+  [/母公司(?:口径|报表)?/i, '母公司'],
+  [/合并(?:口径|报表)?/i, '合并'],
+];
+
+export function normalizeBasis(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.normalize('NFKC').replace(/\s+/g, ' ').trim();
+  if (!trimmed || /^(?:null|none|n\/a|unknown|-|—)$/i.test(trimmed)) return null;
+  const stripped = trimmed.replace(/\s*(?:basis|definition|口径|标准)$/i, '').trim() || trimmed;
+  return stripped.slice(0, 80);
+}
+
+export function basisKey(raw: unknown): string {
+  const normalized = normalizeBasis(raw);
+  if (!normalized) return '';
+  for (const [pattern, canonical] of BASIS_ALIASES) {
+    if (pattern.test(normalized)) return canonical.toLowerCase();
+  }
+  return normalized.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ').trim();
+}
+
+export function detectBasisFromText(...parts: (string | null | undefined)[]): string | null {
+  const combined = parts.filter((part): part is string => Boolean(part && part.trim())).join(' | ');
+  if (!combined) return null;
+  for (const [pattern, canonical] of BASIS_ALIASES) {
+    if (pattern.test(combined)) return canonical;
+  }
+  return null;
+}
+
 function dice(a: string, b: string): number {
   const x = bigrams(a);
   const y = bigrams(b);

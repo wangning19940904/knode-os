@@ -28,7 +28,7 @@ import {
 import { retireTier0Placeholders } from './concepts.js';
 import { loadOntology, Ontology } from './ontology.js';
 import { mergeSegmentResults, Segment, segmentText } from './segment.js';
-import { ExtractedClaim, ExtractedEntity, ExtractedRelation, PageContext } from './store.js';
+import { ExtractedClaim, ExtractedEntity, ExtractedOpenQuestion, ExtractedRelation, PageContext } from './store.js';
 
 /**
  * Tier-1 — asynchronous LLM entity/relation extraction (LightRAG-style flat
@@ -134,7 +134,7 @@ export async function applyTier1Scope(
   store: Store,
   doc: { path: string; sha256: string },
   page: PageContext,
-  extracted: { entities: ExtractedEntity[]; relations: ExtractedRelation[]; claims?: ExtractedClaim[]; subject?: { name: string; type: string } | null },
+  extracted: { entities: ExtractedEntity[]; relations: ExtractedRelation[]; claims?: ExtractedClaim[]; openQuestions?: ExtractedOpenQuestion[]; subject?: { name: string; type: string } | null },
   opts: {
     model: string;
     actor?: string;
@@ -178,6 +178,7 @@ export async function applyTier1Scope(
           docDate: opts.docDate ?? null,
           segments: opts.segments,
           docSubject: extracted.subject ?? null,
+          openQuestions: extracted.openQuestions,
         });
         // here rather than after COMMIT: a re-index waiting on the lock queues
         // its new text once this commits, and a later dequeue would take that away

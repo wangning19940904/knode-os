@@ -9,6 +9,8 @@ import { resolveEntityContext, splitEntities } from '../graph/entity-context.js'
 import { auditDuplicateEntities } from '../graph/dedupe.js';
 import { refreshRecommendations } from '../research/recommend.js';
 import { reviewClaims } from '../graph/claim-review.js';
+import { resolveOpenQuestions } from '../graph/question-resolver.js';
+import { verifyAgainstSources } from '../graph/verify-pass.js';
 import { createEmbeddingProvider, EmbeddingProvider } from '../ingest/embeddings.js';
 import { writeDeps } from '../lineage/deps.js';
 import { LlmClient } from '../llm/client.js';
@@ -18,6 +20,7 @@ import { alikeWording, wordingOf } from '../graph/wording.js';
 import { Store } from '../store/db.js';
 import { groupBy, toDateString } from '../store/temporal.js';
 import { refreshNavigationIfChanged } from './navigation.js';
+import { ensureEscalations } from './corpus.js';
 import { ensureHotTopics, PagesContext, retireConceptClusterPages } from './pages.js';
 
 /**
@@ -50,6 +53,12 @@ export interface Tier2Stats {
   entitySplits?: number;
   /** Claims whose state (attribute, value, effective date) was read this run (docs/design/29). */
   claimStateRead?: number;
+  /** Open questions resolved against the local corpus (review.resolveOpenQuestions). */
+  questionsResolved?: number;
+  /** Open questions confirmed unresolvable from the local corpus. */
+  questionsUnresolvable?: number;
+  /** Source-verify findings queued as suggestions (review.verifyAgainstSource). */
+  verifyFindings?: number;
 }
 
 /**
@@ -158,6 +167,28 @@ export async function refineWiki(
     stats.claimReviews = (await reviewClaims({ store, llm, config }, { onProgress: progress })).suggested;
   } catch (err) {
     progress(`claim review failed: ${err instanceof Error ? err.message : err}`);
+  }
+  if (config.review?.resolveOpenQuestions) {
+    try {
+      const gapStats = await resolveOpenQuestions({ store, llm, embedder: ctx.embedder, config }, { onProgress: progress });
+      stats.questionsResolved = gapStats.resolved;
+      stats.questionsUnresolvable = gapStats.unresolvable;
+    } catch (err) {
+      progress(`open-questions resolver failed: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+  if (config.review?.verifyAgainstSource) {
+    try {
+      const verifyStats = await verifyAgainstSources({ store, dataDir: store.dataDir, llm, config }, { onProgress: progress });
+      stats.verifyFindings = verifyStats.findings;
+    } catch (err) {
+      progress(`source-verify pass failed: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+  try {
+    await ensureEscalations(ctx, { actor: 'tier2' });
+  } catch (err) {
+    progress(`escalations page failed: ${err instanceof Error ? err.message : err}`);
   }
 
   try {

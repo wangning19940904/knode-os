@@ -9,7 +9,7 @@ import { toDateString, toIso } from '../store/temporal.js';
 import { directJudge, JudgeCall, JudgeRunner, verdictMayDecide } from '../work/judge.js';
 import { applyClaimMerge, reanchorClaimGroups } from './claim-merge.js';
 import { pendingRekey, rekeyState, rekeyWeeklyReadings } from './claim-rekey.js';
-import { isTextKey, sameValue, seriesObject, settleSeriesObjects, statementObject } from './claim-state.js';
+import { basisKey, isTextKey, sameValue, seriesObject, settleSeriesObjects, statementObject } from './claim-state.js';
 import { claimId, readingWeek } from './store.js';
 import { packSubjectBatches, SubjectBatch } from './subject-batches.js';
 import { alikeWording, Wording, wordingOf, wordingPrefixLength } from './wording.js';
@@ -120,6 +120,7 @@ interface ClaimLite {
   /** Claim state (docs/design/29): the subject's canonical attribute key, the value and the effective date. */
   date_source: string | null;
   attribute: string | null;
+  basis?: string | null;
   value_num: number | null;
   value_text: string | null;
   unit: string | null;
@@ -685,10 +686,11 @@ export function monthsApart(
  * One day with two values is a real disagreement or a misreading: the judge's.
  */
 export function seriesRelation(
-  a: Pick<ClaimLite, 'subject' | 'object' | 'kind' | 'attribute' | 'value_num' | 'value_text' | 'unit' | 'eff'> & Partial<Pick<ClaimLite, 'object_name' | 'object_type' | 'statement' | 'subject_name'>>,
-  b: Pick<ClaimLite, 'subject' | 'object' | 'kind' | 'attribute' | 'value_num' | 'value_text' | 'unit' | 'eff'> & Partial<Pick<ClaimLite, 'object_name' | 'object_type' | 'statement' | 'subject_name'>>,
+  a: Pick<ClaimLite, 'subject' | 'object' | 'kind' | 'attribute' | 'value_num' | 'value_text' | 'unit' | 'eff'> & Partial<Pick<ClaimLite, 'object_name' | 'object_type' | 'statement' | 'subject_name' | 'basis'>>,
+  b: Pick<ClaimLite, 'subject' | 'object' | 'kind' | 'attribute' | 'value_num' | 'value_text' | 'unit' | 'eff'> & Partial<Pick<ClaimLite, 'object_name' | 'object_type' | 'statement' | 'subject_name' | 'basis'>>,
 ): 'different_time' | 'same' | null {
   if (!a.attribute || a.attribute !== b.attribute || a.subject !== b.subject || a.kind !== b.kind) return null;
+  if (basisKey(a.basis) !== basisKey(b.basis)) return null;
   // each one's object, else what its statement is about, settled against the other's (settleSeriesObjects)
   const read = [a, b].map((c) => {
     const object = seriesObject(c.attribute, { id: c.object, name: c.object_name, type: c.object_type }, c.value_text);
@@ -760,7 +762,7 @@ const CLAIM_SELECT = `SELECT c.id, c.subject_id, COALESCE(se.canonical_id, c.sub
             oe.name AS object_name, oe.type AS object_type, se.name AS subject_name, c.statement, c.status, c.kind, c.type, c.valid_from, c.valid_to, c.event_at, c.observed_at,
             c.evidence_count, (SELECT count(*)::int FROM claims m WHERE m.canonical_id = c.id) AS members,
             c.tx_from, s.key AS source_path, c.chunk_id,
-            COALESCE(ak.canonical, c.attribute) AS attribute, c.value_num, c.value_text, c.unit,
+           COALESCE(ak.canonical, c.attribute) AS attribute, c.basis, c.value_num, c.value_text, c.unit,
             COALESCE(c.effective_at, c.event_at, c.valid_from, c.observed_at) AS eff,
             COALESCE(c.date_source, CASE WHEN c.event_at IS NOT NULL OR c.valid_from IS NOT NULL THEN 'stated' WHEN c.observed_at IS NOT NULL THEN 'document' END) AS date_source
      FROM claims c

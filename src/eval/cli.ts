@@ -234,6 +234,26 @@ async function waitedOut(run: typeof runEval, opts: Parameters<typeof runEval>[0
   }
 }
 
+export function parseSystemModels(raw?: string): Record<string, string> | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  const out: Record<string, string> = {};
+  for (const part of raw.split(',')) {
+    const entry = part.trim();
+    if (!entry) continue;
+    const eq = entry.indexOf('=');
+    if (eq <= 0 || eq === entry.length - 1) {
+      throw new Error(`invalid --system-models entry "${entry}" (expected system=model)`);
+    }
+    const systemId = entry.slice(0, eq).trim();
+    const modelName = entry.slice(eq + 1).trim();
+    if (!systemId || !modelName) {
+      throw new Error(`invalid --system-models entry "${entry}" (expected system=model)`);
+    }
+    out[systemId] = modelName;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 export function registerEvalCommands(program: Command): void {
   const evalCmd = program.command('eval').description('knowledge benchmark suite: packs, systems, runs, reports (docs/design/23; data in ~/knode-eval)');
 
@@ -454,6 +474,7 @@ export function registerEvalCommands(program: Command): void {
     .option('--embedding-fallback', "with --embedding-endpoint: use the workspace's embedder while the endpoint is unreachable")
     .option('--chat-connection <id>', 'answer model calls from this connection of the --config-from workspace (an API endpoint) instead of codex exec')
     .option('--model <model>', 'model every system uses (Codex\'s, or the connection\'s)', '')
+    .option('--system-models <sys=model,...>', 'per-system model overrides for cross-tier ROI evaluation (e.g. agent-grep=gpt-5.4,agent-knode-full=gpt-5.4-mini)')
     .option('--build-effort <e>', 'reasoning effort for building', 'low')
     .option('--answer-effort <e>', 'reasoning effort for answering', 'medium')
     .option('--judge <provider>', 'judge CLI provider', 'claude-cli')
@@ -554,6 +575,7 @@ export function registerEvalCommands(program: Command): void {
         embeddingEndpoint: opts.embeddingEndpoint,
         embeddingFallback: opts.embeddingFallback,
         model: opts.model,
+        systemModels: parseSystemModels(opts.systemModels),
         buildEffort: opts.buildEffort as LlmEffort,
         answerEffort: opts.answerEffort as LlmEffort,
         judgeProvider: opts.judge,

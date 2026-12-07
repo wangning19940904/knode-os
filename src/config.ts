@@ -1205,6 +1205,12 @@ export interface ReviewConfig {
    * past `off`. Edited on the Research tab.
    */
   external: ReviewExternal;
+  /** Run the open-questions gap resolver during Tier-2 refine (default false). */
+  resolveOpenQuestions?: boolean;
+  /** Maximum open questions examined per gap-resolution pass (default 10). */
+  resolveLimit?: number;
+  /** Run optional source-verify Analyzer pass during Tier-2 refine (default false). */
+  verifyAgainstSource?: boolean;
 }
 
 export interface KnodeConfig {
@@ -1492,6 +1498,9 @@ export function defaultConfig(): KnodeConfig {
       claimMergeMinConfidence: 0.9,
       claimMergeMaxJudgedPerRun: 1200,
       external: 'verify',
+      resolveOpenQuestions: false,
+      resolveLimit: 10,
+      verifyAgainstSource: false,
     },
     processing: { ...DEFAULT_PROCESSING },
     chat: { agent: 'default', model: '', historyTurns: 12, keep: 200 },

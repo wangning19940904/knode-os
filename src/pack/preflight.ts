@@ -7,9 +7,11 @@ import { secondRound } from '../search/second.js';
 import { tableFactsForAsk } from '../search/table-facts.js';
 import { walkRelations } from '../search/walk.js';
 import { queryClaims } from '../store/claims.js';
+import { corpusCoverageSummary, formatCoverageNote } from '../store/coverage.js';
 import { toVectorLiteral, VECTOR_TYPE } from '../store/db.js';
 import { NO_FILTER, NO_TEMPORAL, type ResolvedScopeFilter, type ResolvedTemporal } from '../store/resolver.js';
 import { toDateString } from '../store/temporal.js';
+import { collectEscalations } from '../wiki/corpus-views.js';
 import { matchEntities, type PackEntity } from './pack.js';
 
 export interface PreflightEntity {
@@ -91,6 +93,8 @@ export interface PreflightMap {
   walkSteps?: PreflightWalkStep[];
   communities?: PreflightCommunity[];
   corpusDocCount?: number;
+  coverageNote?: string;
+  escalations?: string[];
   directories: PreflightDirectory[];
   files: PreflightFile[];
   claims: PreflightClaim[];
@@ -863,7 +867,7 @@ export async function buildPreflightMap(
   }
 
   const claimCounts = await fetchEntityClaimCounts(ctx, displayEntityIds);
-  const [graphBundle, claimBundle, tableBundle, globalContext, walkBundle, secondBundle] = await Promise.all([
+  const [graphBundle, claimBundle, tableBundle, globalContext, walkBundle, secondBundle, coverage, allEscalations] = await Promise.all([
     fetchGraphNeighborhood(ctx, question, walkSeeds, maxRelations, { isMultihop }),
     fetchRelevantClaims(ctx, question, displayEntities, maxClaims, temporal, filter, claimCounts),
     tableFactsForAsk(ctx.store, question, subjects, { embedder: ctx.embedder, paths: hitPaths }).catch(() => null),
@@ -885,7 +889,15 @@ export async function buildPreflightMap(
           model: ctx.embedder.model,
         }).catch(() => null)
       : Promise.resolve(null),
+    corpusCoverageSummary(ctx.store).catch(() => null),
+    collectEscalations(ctx.store).catch(() => []),
   ]);
+  const coverageNote = coverage ? formatCoverageNote(coverage) : null;
+  const entityNamesLower = new Set(displayEntities.flatMap((entity) => [entity.name.toLowerCase(), ...entity.aliases.map((a) => a.toLowerCase())]));
+  const matchedEscalations = allEscalations.filter((item) => entityNamesLower.has(item.subject.toLowerCase()));
+  const pickedEscalations = (matchedEscalations.length > 0 ? matchedEscalations : isGlobalOrAggregationQuestion(question) ? allEscalations : [])
+    .slice(0, 3)
+    .map((item) => `[${item.kind}] ${item.subject}: ${compactSnippet(item.title, 100)}`);
 
   const entities: PreflightEntity[] = displayEntities.map((entity) => ({
     id: entity.id,
@@ -998,6 +1010,8 @@ export async function buildPreflightMap(
     ...(walkSteps.length ? { walkSteps } : {}),
     ...(globalContext?.communities.length ? { communities: globalContext.communities } : {}),
     ...(globalContext?.corpusDocCount ? { corpusDocCount: globalContext.corpusDocCount } : {}),
+    ...(coverageNote ? { coverageNote } : {}),
+    ...(pickedEscalations.length ? { escalations: pickedEscalations } : {}),
     directories,
     files: [...fileMap.values()],
     claims: claimBundle.claims,
@@ -1043,6 +1057,9 @@ export function formatPreflightMap(map: PreflightMap, maxChars = DEFAULT_MAX_CHA
   ];
   if (map.corpusDocCount && map.corpusDocCount > 0) {
     header.push(`_Corpus size: ${map.corpusDocCount} indexed documents. For global counts/lists/absences, use \`knode_query\` / \`knode_claims\` / \`knode_table\` or full-directory \`rg\` rather than only the top files below._`);
+  }
+  if (map.coverageNote) {
+    header.push(`_${map.coverageNote}_`);
   }
 
   const sections: { key: string; priority: number; budget: number; lines: string[] }[] = [];
@@ -1094,6 +1111,15 @@ export function formatPreflightMap(map: PreflightMap, maxChars = DEFAULT_MAX_CHA
       `- ${map.communities.map((comm) => `\`${comm.path}\`${comm.title ? ` (${comm.title})` : ''}`).join(', ')}`,
     ];
     sections.push({ key: 'communities', priority: 2, budget: 320, lines: sec });
+  }
+
+  if (map.escalations && map.escalations.length > 0) {
+    const sec: string[] = [
+      '',
+      '**Escalations & Red Flags (`wiki/escalations.md`)**',
+      ...map.escalations.map((line) => `- ${line}`),
+    ];
+    sections.push({ key: 'escalations', priority: 2, budget: 360, lines: sec });
   }
 
   if (map.directories.length > 0) {

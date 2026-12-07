@@ -65,6 +65,19 @@ export interface Efficiency {
   n: number;
 }
 
+export interface RoiSummary {
+  model: string | null;
+  correctness: number | null;
+  deltaCorrectness: number | null;
+  queryUsd: number;
+  costRatio: number | null;
+  savingsPerQueryUsd: number | null;
+  buildUsd: number;
+  breakEvenUsdQueries: number | null;
+  amortizedQueryUsd: Record<string, number>;
+  n: number;
+}
+
 /** A build's cost per corpus document: weighted tokens and model calls, over the documents it was given. */
 export interface BuildPerDoc {
   documents: number;
@@ -386,6 +399,8 @@ export interface ReportData {
    * per 1k tokens with the build spread over 100 and 1000 queries.
    */
   efficiency: Record<string, Record<string, Efficiency>>;
+  /** Cross-tier USD ROI and break-even summary against agent-grep, per pack and system. */
+  roi?: Record<string, Record<string, RoiSummary>>;
   /** Update batches: what each group's incremental build cost, and how each system answered after it. */
   updates: Record<string, { batch: string; builds: { group: string; ok: boolean; ms: number; weightedTokens: number; embeddingTokens: number; calls: number }[]; correctness: Record<string, Cell> }[]>;
   pooled: (Paired & { significant: boolean })[];
@@ -531,6 +546,7 @@ export function buildReportData(runDir: string): ReportData {
   // for the group's usual answerer, and for every system that answers from the build
   const { breakEven, breakEvenBySystem } = breakEvenOf(perQuery, builds);
   const buildPerDoc = buildPerDocOf(builds, store.meta()?.staged);
+  const roi = roiSummaryOf(usage, perQuery, builds, store.meta()?.model?.systemModels);
 
   // pooled paired comparison of correctness against the baseline, over the tasks both answered (repeats averaged per task)
   const perTask = new Map<string, number[]>();
@@ -619,7 +635,7 @@ export function buildReportData(runDir: string): ReportData {
     ? fs.readFileSync(path.join(runDir, 'meter.jsonl'), 'utf8').split('\n').filter((l) => l.includes('"__judge__"')).length
     : 0;
   return {
-    run: store.meta(), packs, systems, usage, retrieval, emergence, generation, perQuery, tools, builds, breakEven, breakEvenBySystem, buildPerDoc, lists, efficiency, updates, pooled, paired, byType, typesByPack, typeDeltas,
+    run: store.meta(), packs, systems, usage, retrieval, emergence, generation, perQuery, tools, builds, breakEven, breakEvenBySystem, buildPerDoc, lists, efficiency, roi, updates, pooled, paired, byType, typesByPack, typeDeltas,
     separation, costPerCorrect, ...(ladder.length ? { ladder } : {}), ...(discrimination ? { discrimination } : {}), ...(separability ? { separability } : {}), ...(Object.keys(knodeTools).length ? { knodeTools } : {}),
     variance, repeatPairs, judgeUsage: { calls: judgeEvents, weightedTokens: 0, costUsd: 0 }, judgeAudit: judgeAuditOf(store),
     ...(decoys ? { judgeDecoys: decoys } : {}),
@@ -1103,6 +1119,14 @@ export function buildCostOf(builds: BuildRecord[], pack: string, group: string):
   return { first: first.usage.weightedTokens, updates, total: first.usage.weightedTokens + updates, calls: first.usage.calls + ups.reduce((s, b) => s + b.usage.calls, 0) };
 }
 
+export function buildUsdCostOf(builds: BuildRecord[], pack: string, group: string): { firstUsd: number; updatesUsd: number; totalUsd: number } | null {
+  const first = builds.find((b) => b.pack === pack && b.system === group && b.ok);
+  if (!first) return null;
+  const ups = builds.filter((b) => b.pack === pack && b.ok && b.system.startsWith(`${group}@`));
+  const updatesUsd = ups.reduce((sum, item) => sum + item.usage.costUsd, 0);
+  return { firstUsd: first.usage.costUsd, updatesUsd, totalUsd: first.usage.costUsd + updatesUsd };
+}
+
 /** Queries after which a build that cost `build` pays for itself against a baseline: null when the system is not cheaper per query. */
 const breakEvenAt = (build: number, baseline: number, own: number): number | null => (own < baseline ? build / (baseline - own) : null);
 
@@ -1143,6 +1167,49 @@ export function buildPerDocOf(builds: BuildRecord[], staged: Record<string, { do
     const documents = b.system.includes('@') ? files : staged?.[b.pack]?.documents ?? null;
     if (!documents) continue;
     (out[b.pack] ??= {})[b.system] = { documents, weightedTokens: b.usage.weightedTokens / documents, calls: b.usage.calls / documents };
+  }
+  return out;
+}
+
+export function roiSummaryOf(
+  usage: ReportData['usage'],
+  perQuery: ReportData['perQuery'],
+  builds: BuildRecord[],
+  systemModels?: Record<string, string>,
+): Record<string, Record<string, RoiSummary>> {
+  const out: Record<string, Record<string, RoiSummary>> = {};
+  for (const [pack, bySystem] of Object.entries(perQuery)) {
+    const basePerQuery = bySystem[BASELINE];
+    const baseUsd = basePerQuery?.costUsd;
+    const baseCorrectness = usage[pack]?.[BASELINE]?.correctness?.value ?? null;
+    for (const [system, pq] of Object.entries(bySystem)) {
+      const correctness = usage[pack]?.[system]?.correctness?.value ?? null;
+      const group = groupOf(system);
+      const buildCost = group ? buildUsdCostOf(builds, pack, group) : null;
+      const buildUsd = buildCost?.totalUsd ?? 0;
+      const deltaCorrectness = correctness !== null && baseCorrectness !== null ? correctness - baseCorrectness : null;
+      const savingsPerQueryUsd = baseUsd !== undefined ? baseUsd - pq.costUsd : null;
+      const costRatio = baseUsd !== undefined && baseUsd > 0 && pq.costUsd > 0 ? baseUsd / pq.costUsd : null;
+      const breakEvenUsdQueries =
+        baseUsd === undefined || system === BASELINE
+          ? system === BASELINE ? 0 : null
+          : breakEvenAt(buildUsd, baseUsd, pq.costUsd);
+      const amortizedQueryUsd = Object.fromEntries(
+        AMORTIZE_AT.map((queries) => [String(queries), pq.costUsd + buildUsd / queries]),
+      );
+      (out[pack] ??= {})[system] = {
+        model: systemModels?.[system] ?? null,
+        correctness,
+        deltaCorrectness,
+        queryUsd: pq.costUsd,
+        costRatio,
+        savingsPerQueryUsd,
+        buildUsd,
+        breakEvenUsdQueries,
+        amortizedQueryUsd,
+        n: pq.n,
+      };
+    }
   }
   return out;
 }
@@ -1532,6 +1599,31 @@ export function renderReport(d: ReportData): string {
           s === BASELINE ? '—' : x.breakEven === null ? 'never' : fmtNum(x.breakEven),
         ])), '');
       lines.push(...totalCostLines(pack, eff));
+    }
+    const roiPack = d.roi?.[pack];
+    if (roiPack && Object.values(roiPack).some((row) => row.queryUsd > 0 || row.buildUsd > 0)) {
+      lines.push('### Cross-tier ROI & USD break-even', '');
+      lines.push(`Compares each system's correctness and per-query USD cost against ${BASELINE}, including USD break-even queries (\`build USD / (baseline query USD - system query USD)\`) and amortized USD/query.`, '');
+      lines.push(
+        mdTable(
+          ['system', 'model', 'correctness', 'Δ vs baseline', 'USD / query', 'cost ratio', 'USD savings / q', 'build USD', 'USD break-even', ...AMORTIZE_AT.map((q) => `USD/q @ ${q}`)],
+          Object.entries(roiPack)
+            .sort()
+            .map(([sys, row]) => [
+              sys,
+              row.model ?? '—',
+              row.correctness === null ? '—' : round(row.correctness, 3).toFixed(3),
+              sys === BASELINE || row.deltaCorrectness === null ? '—' : `${row.deltaCorrectness >= 0 ? '+' : ''}${round(row.deltaCorrectness, 3).toFixed(3)}`,
+              `$${row.queryUsd.toFixed(4)}`,
+              sys === BASELINE || row.costRatio === null ? '—' : row.costRatio >= 1 ? `1/${row.costRatio.toFixed(1)}×` : `${(1 / row.costRatio).toFixed(1)}×`,
+              sys === BASELINE || row.savingsPerQueryUsd === null ? '—' : `${row.savingsPerQueryUsd >= 0 ? '+' : ''}$${row.savingsPerQueryUsd.toFixed(4)}`,
+              row.buildUsd > 0 ? `$${row.buildUsd.toFixed(3)}` : '—',
+              sys === BASELINE ? '—' : row.breakEvenUsdQueries === null ? 'never' : fmtNum(row.breakEvenUsdQueries),
+              ...AMORTIZE_AT.map((q) => `$${(row.amortizedQueryUsd[String(q)] ?? row.queryUsd).toFixed(4)}`),
+            ]),
+        ),
+        '',
+      );
     }
     const ups = d.updates[pack];
     if (ups?.length) {

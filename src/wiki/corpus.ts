@@ -2,7 +2,7 @@ import path from 'node:path';
 import { Store } from '../store/db.js';
 import { toDateString } from '../store/temporal.js';
 import {
-  datedClaimCounts, DISAGREEMENTS_PAGE, disagreements, extendsName, MENTION_BROAD_CORPUS, MENTION_BROAD_SHARE, MENTION_MIN_DOCS, MENTION_SCAN_CHUNKS, planMentionPage, rootsOf, timelineCountHint, timelinePeriods, usableName,
+  collectEscalations, datedClaimCounts, DISAGREEMENTS_PAGE, disagreements, extendsName, MENTION_BROAD_CORPUS, MENTION_BROAD_SHARE, MENTION_MIN_DOCS, MENTION_SCAN_CHUNKS, planMentionPage, rootsOf, timelineCountHint, timelinePeriods, usableName,
 } from './corpus-views.js';
 import { pageEmbeddingBatch, PagePlan, PagesContext, regeneratePage, restoreArchived, splitPagePath } from './pages.js';
 
@@ -123,6 +123,16 @@ export async function ensureDisagreements(ctx: PagesContext, opts: CorpusPassOpt
   }
   await regeneratePage(ctx, 'wiki/disagreements/index.md#disagreements', 'disagreements_index', { actor });
   return written;
+}
+
+export async function ensureEscalations(ctx: PagesContext, opts: CorpusPassOptions = {}): Promise<string[]> {
+  const actor = opts.actor ?? 'wiki';
+  const items = await collectEscalations(ctx.store);
+  if (items.length === 0) {
+    await regeneratePage(ctx, 'wiki/escalations.md', 'escalations', { actor });
+    return [];
+  }
+  return writeAll(ctx, ['wiki/escalations.md'], 'escalations', actor);
 }
 
 interface Candidate { id: string; name: string; docs: number }
@@ -263,5 +273,6 @@ export async function ensureCorpusPages(ctx: PagesContext, opts: CorpusPassOptio
     ...await ensureMentionPages(ctx, opts),
     ...await ensureTimelines(ctx, opts),
     ...await ensureDisagreements(ctx, opts),
+    ...await ensureEscalations(ctx, opts),
   ];
 }

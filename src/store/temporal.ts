@@ -371,6 +371,9 @@ export interface ClaimAsOf {
   /** The scope of the supporter effective_at came from, so the date and the source shown agree. */
   effective_scope_id: string | null;
   correction: boolean;
+  basis: string | null;
+  quote: string | null;
+  related_entities: string[];
 }
 
 /** One supporter's own date: the date it states, else its document's. */
@@ -429,6 +432,17 @@ export function foldClaimEvidence(row: { id: string; subject_id: string; stateme
     measure = parseMeasure(row.statement, subjectName);
   }
   const correction = rows.some((r) => r.attrs.correction === true) || isCorrectionStatement(row.statement);
+  const basis = byWeight.map((r) => str(r.attrs.basis)).find(Boolean) ?? null;
+  const quote = byWeight.map((r) => str(r.attrs.quote)).find(Boolean) ?? null;
+  const relatedSet = new Set<string>();
+  for (const r of byWeight) {
+    const list = r.attrs.related_entities;
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        if (typeof item === 'string' && item.trim()) relatedSet.add(item.trim());
+      }
+    }
+  }
   return {
     id: row.id,
     subject_id: row.subject_id,
@@ -452,6 +466,9 @@ export function foldClaimEvidence(row: { id: string; subject_id: string; stateme
     date_source: newest?.source ?? null,
     effective_scope_id: newest?.r.scope_id ?? null,
     correction,
+    basis,
+    quote,
+    related_entities: [...relatedSet].slice(0, 8),
   };
 }
 

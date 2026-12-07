@@ -30,6 +30,8 @@ import { applyMerge, correctEntity, listMerges, unmergeEntity } from './graph/me
 import { readEntityCorrections } from './graph/corrections.js';
 import { auditDuplicateEntities } from './graph/dedupe.js';
 import { reviewClaims } from './graph/claim-review.js';
+import { resolveOpenQuestions } from './graph/question-resolver.js';
+import { verifyAgainstSources } from './graph/verify-pass.js';
 import { resolveEntityId } from './graph/resolve.js';
 import { cancelJob, getJob, listJobs, queueJob, resumeJob, retryJob, ResearchJob, ResearchStatus } from './research/jobs.js';
 import { activePause } from './research/failure.js';
@@ -2249,6 +2251,46 @@ reviewCmd
     const ctx = await createContext(dataDir());
     try {
       console.log(JSON.stringify(await reviewClaims(ctx, { onProgress: (m) => console.log(`  ${m}`), limit: Number(opts.limit) }), null, 2));
+    } finally {
+      await ctx.store.close();
+    }
+  });
+program
+  .command('resolve-gaps')
+  .description('resolve open_questions gaps strictly against local corpus evidence (writes quarantined claims or marks unresolvable)')
+  .option('--limit <n>', 'max open questions to examine', '10')
+  .option('--entity <name>', 'restrict to one entity name')
+  .option('--trusted', 'write resolved claims with trusted tier instead of quarantined')
+  .option('--no-write-claims', 'update open_questions status only without writing claims')
+  .action(async (opts: { limit: string; entity?: string; trusted?: boolean; writeClaims?: boolean }) => {
+    const ctx = await createContext(dataDir());
+    try {
+      const res = await resolveOpenQuestions(ctx, {
+        limit: Number(opts.limit),
+        entityName: opts.entity,
+        trust: opts.trusted ? 'trusted' : 'quarantined',
+        writeClaims: opts.writeClaims,
+        onProgress: (m) => console.log(`  ${m}`),
+      });
+      console.log(JSON.stringify(res, null, 2));
+    } finally {
+      await ctx.store.close();
+    }
+  });
+program
+  .command('verify')
+  .description('compare extracted claims against raw source documents and queue discrepancies as review suggestions')
+  .option('--path <paths...>', 'specific document path(s) to verify')
+  .option('--limit <n>', 'max documents to verify when --path is omitted', '5')
+  .action(async (opts: { path?: string[]; limit: string }) => {
+    const ctx = await createContext(dataDir());
+    try {
+      const res = await verifyAgainstSources(ctx, {
+        paths: opts.path,
+        limit: Number(opts.limit),
+        onProgress: (m) => console.log(`  ${m}`),
+      });
+      console.log(JSON.stringify(res, null, 2));
     } finally {
       await ctx.store.close();
     }

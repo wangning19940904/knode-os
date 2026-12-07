@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { AppContext } from '../context.js';
 import { safePath } from '../fs/files.js';
+import { UNTRUSTED_DATA_GUARD } from '../llm/safety.js';
 import { pool } from '../pool.js';
 import { ResearchAgent, withModel } from './agent.js';
 import { getJob, ResearchJob } from './jobs.js';
@@ -182,7 +183,7 @@ function sessions(ctx: AppContext, input: PipelineInput): Sessions {
       maxTurns: turns,
       timeoutMs: research?.timeoutMs ?? 1_200_000,
       cwd: ws.dir,
-      prompt,
+      prompt: `${UNTRUSTED_DATA_GUARD}\n\n${prompt}`,
       mcp: input.mcp,
       readDirs: input.readDirs,
       jobId: job.id,

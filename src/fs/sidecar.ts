@@ -95,6 +95,17 @@ export interface SidecarClaim {
   eventDate?: string | null;
   /** Segment of a long document it was extracted from. */
   segment?: number;
+  basis?: string | null;
+  quote?: string | null;
+  relatedEntities?: string[] | null;
+}
+
+export interface SidecarOpenQuestion {
+  question: string;
+  entity?: string | null;
+  category?: string | null;
+  priority?: number | null;
+  neededDoc?: string | null;
 }
 
 /**
@@ -115,6 +126,7 @@ export interface SidecarSegment {
   entities: SidecarEntity[];
   relations: SidecarRelation[];
   claims: SidecarClaim[];
+  openQuestions?: SidecarOpenQuestion[];
   /** First segment only: the entity the whole document is mainly about, null when it covers many. */
   subject?: { name: string; type: string } | null;
   model: string;
@@ -142,6 +154,7 @@ export interface SidecarTier1 {
   entities: SidecarEntity[];
   relations: SidecarRelation[];
   claims?: SidecarClaim[];
+  openQuestions?: SidecarOpenQuestion[];
   model: string;
   /** sha256 of the content the extraction was computed from. */
   contentSha: string;

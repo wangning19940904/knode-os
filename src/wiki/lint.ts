@@ -30,6 +30,7 @@ import { ensureRecentResearch } from './pages.js';
  *   expired          an OKF `stale_after` in the past
  *   superseded_text  a page still stating a fact a newer fact replaced
  *   open_dispute     a page whose claims are in an open dispute
+ *   oversized        a wiki page larger than 80 KB (hard for line-budgeted agents to read)
  *
  * A [[link]] to a name the graph has is not a finding even with no page
  * behind it: it opens the entity (or the entity's page, filed under another
@@ -40,7 +41,9 @@ import { ensureRecentResearch } from './pages.js';
  * report) and files refresh suggestions for stale research pages.
  */
 
-export type LintKind = 'orphan' | 'broken_link' | 'stale_research' | 'unreviewed' | 'expired' | 'superseded_text' | 'open_dispute';
+export type LintKind = 'orphan' | 'broken_link' | 'stale_research' | 'unreviewed' | 'expired' | 'superseded_text' | 'open_dispute' | 'oversized';
+
+export const WIKI_PAGE_OVERSIZED_BYTES = 80 * 1024;
 
 export interface LintIssue {
   kind: LintKind;
@@ -247,6 +250,10 @@ export async function lintWiki(ctx: AppContext, opts: LintOptions = {}): Promise
   const now = new Date().toISOString();
   const unreviewedMs = (opts.unreviewedDays ?? 7) * 24 * 3600 * 1000;
   for (const p of pages) {
+    const bytes = Buffer.byteLength(p.text, 'utf8');
+    if (bytes > WIKI_PAGE_OVERSIZED_BYTES) {
+      issues.push({ kind: 'oversized', path: p.path, detail: `${Math.round(bytes / 1024)} KB exceeds ${Math.round(WIKI_PAGE_OVERSIZED_BYTES / 1024)} KB — split into linked subpages or query via knode_claims` });
+    }
     const staleAfter = toIso(typeof p.frontmatter.stale_after === 'string' ? p.frontmatter.stale_after : null);
     if (staleAfter && staleAfter < now) issues.push({ kind: 'expired', path: p.path, detail: `stale_after ${staleAfter.slice(0, 10)} has passed` });
     if (!p.research) continue;
@@ -288,7 +295,7 @@ export async function lintWiki(ctx: AppContext, opts: LintOptions = {}): Promise
   );
   for (const d of disputed) issues.push({ kind: 'open_dispute', path: d.key, detail: `${d.n} open dispute(s) with trusted claims` });
 
-  const counts = { orphan: 0, broken_link: 0, stale_research: 0, unreviewed: 0, expired: 0, superseded_text: 0, open_dispute: 0 } as Record<LintKind, number>;
+  const counts = { orphan: 0, broken_link: 0, stale_research: 0, unreviewed: 0, expired: 0, superseded_text: 0, open_dispute: 0, oversized: 0 } as Record<LintKind, number>;
   for (const i of issues) counts[i.kind]++;
 
   // stale research pages become refresh recommendations

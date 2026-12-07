@@ -145,7 +145,16 @@ async function applyAtticScope(store: Store, key: string, sidecar: Sidecar, opts
       if (declared) await applyExtraction(w, page, declared.entities, declared.relations ?? [], declared.claims, 'tier0.frontmatter', { docDate });
       const t1 = sidecar.extraction.tier1;
       if (t1 && t1.status === 'done' && t1.contentSha === sidecar.meta.contentSha256) {
-        await applyExtraction(w, page, t1.entities, t1.relations, t1.claims ?? [], `tier1.llm:${t1.model}`, { docDate });
+        await applyExtraction(w, page, t1.entities, t1.relations, t1.claims ?? [], `tier1.llm:${t1.model}`, {
+          docDate,
+          openQuestions: t1.openQuestions?.map((item) => ({
+            question: item.question,
+            entity: item.entity ?? null,
+            category: (item.category as 'alias' | 'metric_basis' | 'missing_ref' | 'enforceability' | 'conflict' | 'other') ?? 'other',
+            priority: item.priority ?? 0.5,
+            neededDoc: item.neededDoc ?? null,
+          })),
+        });
       }
     },
   );

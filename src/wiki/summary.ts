@@ -6,6 +6,7 @@ import { keyOf } from '../graph/normalize.js';
 import { Segment, segmentSha, segmentText } from '../graph/segment.js';
 import { loadSourceText } from '../ingest/source.js';
 import { ChatMessage, LlmClient } from '../llm/client.js';
+import { redactSecrets, UNTRUSTED_DATA_GUARD } from '../llm/safety.js';
 import { parseFrontmatter } from '../markdown.js';
 import { pluginRegistry } from '../plugins/registry.js';
 import { Queryable } from '../store/migrations.js';
@@ -520,6 +521,7 @@ function pageSystem(work: SummaryWork, entities: SummaryEntity[], part: { index:
     `- Write in ${work.writeIn ?? s.name}.`,
     linkRule(entities),
     channelRule(work),
+    `- ${UNTRUSTED_DATA_GUARD}`,
     `- Max ~${part ? 250 : 400} words.`,
   ].filter((r): r is string => r !== null);
   return `${lead}\n\nOutput rules:\n${rules.join('\n')}`;
@@ -537,6 +539,7 @@ function mergeSystem(work: SummaryWork, read: number): string {
     '- Keep the [[wikilinks]] exactly as the parts spell them and add no new ones; list each entity once.',
     '- Write about the document, not about the parts or the merging.',
     channelRule(work),
+    `- ${UNTRUSTED_DATA_GUARD}`,
     '- Max ~500 words.',
   ].filter((r): r is string => r !== null);
   return `${SUMMARIZE} A long document was summarized part by part; the user message holds the ${read} part summaries${read < total ? ` (${read} of its ${total} parts were read; the page will say so)` : ''}. Merge them into one page about the whole document.\n\nOutput rules:\n${rules.join('\n')}`;
@@ -676,6 +679,7 @@ export function finishSummary(work: SummaryWork, raw: string): { body: string; c
   body = normalizeHeadings(body, scaffold);
   body = normalizeLinks(body, work.vocabulary, work.channels);
   body = dropChannelBullets(body, work.channels, scaffold.entities);
+  body = redactSecrets(body).text;
   if (work.coverage) body = `${body.trimEnd()}\n\n> ${scaffold.coverage(work.coverage)}`;
   return { body: body.replace(/\n{3,}/g, '\n\n').trim(), coverage: work.coverage };
 }

@@ -1,4 +1,5 @@
 import { labelKey } from './labels.js';
+import { detectBasisFromText } from '../graph/claim-state.js';
 import { documentPeriod, effectiveScale, isValueCell, parseCell, parsePeriod, Scale, scaleIn } from './values.js';
 
 /**
@@ -53,6 +54,7 @@ export interface TableFact {
   scaleFactor: number;
   parser: TableParser;
   confidence: number;
+  basis?: string | null;
 }
 
 export interface ParsedTable {
@@ -114,7 +116,15 @@ export function parseTables(text: string, opts: ParseOptions = {}): TableParse {
   }
   for (const b of all) {
     const owner = continued.get(b.table) ?? b.table;
-    for (const f of b.facts) facts.push({ ...f, tableNo: owner.no, tableLine: owner.startLine, tableTitle: owner.title });
+    for (const f of b.facts) {
+      facts.push({
+        ...f,
+        tableNo: owner.no,
+        tableLine: owner.startLine,
+        tableTitle: owner.title,
+        basis: f.basis ?? detectBasisFromText(owner.title, f.section, f.label),
+      });
+    }
   }
   return { tables, facts, subject: documentSubject(text, opts.title ?? null), docPeriod: documentPeriod(text) };
 }

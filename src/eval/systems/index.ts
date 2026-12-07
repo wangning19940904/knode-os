@@ -51,6 +51,8 @@ export const SYSTEM_TRACKS: Record<string, readonly string[]> = {
   'single-call': ['knode-ask', 'rag-hybrid'],
   // the learning suite (docs/design/38 §4.3): the systems that learn, the notes baseline, and two that do not as controls
   learning: [...LEARNING_SYSTEMS, 'agent-grep', 'knode-ask'],
+  // cross-model-tier ROI track: pair with --system-models (e.g. agent-grep=<large>,agent-knode-full=<small>,knode-ask=<small>)
+  roi: ['agent-grep', 'agent-knode-wiki-sources', 'agent-knode-full', 'knode-ask'],
 };
 
 /**

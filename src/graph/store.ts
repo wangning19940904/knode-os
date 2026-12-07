@@ -57,6 +57,23 @@ export interface ExtractedClaim {
   unit?: string | null;
   /** The statement corrects or retracts an earlier report. */
   corrects?: boolean | null;
+  /** Calculation basis / accounting definition / reporting scope (e.g. GAAP, Non-GAAP, Credit Agreement, 合并). */
+  basis?: string | null;
+  /** Bounded verbatim excerpt from the source for operative provisions, thresholds, or explicit comparisons. */
+  quote?: string | null;
+  /** Other entity names tightly coupled with this claim (e.g. comparison counterpart) for entity-page placement. */
+  relatedEntities?: string[] | null;
+}
+
+export const OPEN_QUESTION_CATEGORIES = ['alias', 'metric_basis', 'missing_ref', 'enforceability', 'conflict', 'other'] as const;
+export type OpenQuestionCategory = (typeof OPEN_QUESTION_CATEGORIES)[number];
+
+export interface ExtractedOpenQuestion {
+  question: string;
+  entity?: string | null;
+  category?: OpenQuestionCategory;
+  priority?: number | null;
+  neededDoc?: string | null;
 }
 
 /** A document being wired into the graph: identity plus its indexed chunks. */

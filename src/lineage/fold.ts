@@ -304,7 +304,10 @@ async function foldClaims(q: Queryable, touchedIds: string[], txTime: string, re
     const state = f.attribute || f.correction || (f.effective_scope_id && f.effective_scope_id !== f.primary_scope_id)
       ? [f.attribute, f.value_num, f.value_text, f.unit, f.effective_at, f.effective_scope_id, f.correction]
       : [];
-    const foldSha = sha16([f.status, f.type, f.valid_from, f.valid_to, f.object_id, f.primary_scope_id, f.event_at, f.observed_at, ...(own.length ? [own.length] : []), ...(f.kind === 'fact' ? [] : [f.kind]), ...state]);
+    const wikiExtras = f.basis || f.quote || f.related_entities.length > 0
+      ? [f.basis, f.quote, f.related_entities]
+      : [];
+    const foldSha = sha16([f.status, f.type, f.valid_from, f.valid_to, f.object_id, f.primary_scope_id, f.event_at, f.observed_at, ...(own.length ? [own.length] : []), ...(f.kind === 'fact' ? [] : [f.kind]), ...state, ...wikiExtras]);
     if (!wasLive) result.reopened.claims.add(cur.id);
     if (!wasLive || foldSha !== cur.fold_sha) result.changed.claims.add(cur.id);
     await q.query(
@@ -316,6 +319,7 @@ async function foldClaims(q: Queryable, touchedIds: string[], txTime: string, re
               event_at = $12::timestamptz, observed_at = $13::timestamptz, kind = $14,
               attribute = $15, value_num = $16::float8, value_text = $17, unit = $18,
               effective_at = $19::timestamptz, date_source = $20, effective_scope_id = $21, correction = $22, state_v = $23,
+              basis = $24, quote = $25, related_entities = $26::jsonb,
               tx_from = CASE WHEN tx_to IS NOT NULL THEN $11::timestamptz ELSE tx_from END, tx_to = NULL
        WHERE id = $1`,
       [
@@ -323,6 +327,7 @@ async function foldClaims(q: Queryable, touchedIds: string[], txTime: string, re
         f.primary_scope_id, f.object_id, f.segment_id, f.evidence_count, foldSha, txTime,
         f.event_at, f.observed_at, f.kind,
         f.attribute, f.value_num, f.value_text, f.unit, f.effective_at, f.date_source, f.effective_scope_id, f.correction, CLAIM_STATE_VERSION,
+        f.basis, f.quote, JSON.stringify(f.related_entities),
       ],
     );
   }

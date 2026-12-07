@@ -7,7 +7,7 @@
 
 import type { TrustTier } from './trust.js';
 
-export type ScopeKind = 'doc' | 'wiki-human' | 'tier1' | 'tables' | 'page' | 'datasource' | 'dataset' | 'dream' | 'absence' | 'merge' | 'claim-merge' | 'lint' | 'backref';
+export type ScopeKind = 'doc' | 'wiki-human' | 'tier1' | 'tables' | 'page' | 'datasource' | 'dataset' | 'dream' | 'absence' | 'merge' | 'claim-merge' | 'lint' | 'backref' | 'gap-resolution';
 export type ScopeStatus = 'applying' | 'active' | 'disposed';
 export type DisposeReason = 'removed' | 'replaced' | 'archived' | 'purge';
 

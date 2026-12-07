@@ -3,8 +3,9 @@ import { dateEnd, dateStart } from '../store/dates.js';
 import { Store } from '../store/db.js';
 import { ScopeWriter } from '../lineage/writer.js';
 import { ChatMessage, LlmClient } from '../llm/client.js';
+import { EXTRACTION_ABSENCE_RULE, redactSecrets, UNTRUSTED_DATA_GUARD } from '../llm/safety.js';
 import { stripChunkContext } from '../ingest/chunker.js';
-import { claimMeasure, isCorrectionStatement } from './claim-state.js';
+import { claimMeasure, isCorrectionStatement, normalizeBasis } from './claim-state.js';
 import { findLinks, LinkCandidate, tier0Known } from './concepts.js';
 import { documentContext } from './identity.js';
 import { isGenericSelfReference } from './normalize.js';
@@ -14,7 +15,10 @@ import {
   CLAIM_TYPES,
   ExtractedClaim,
   ExtractedEntity,
+  ExtractedOpenQuestion,
   ExtractedRelation,
+  OPEN_QUESTION_CATEGORIES,
+  OpenQuestionCategory,
   PageContext,
   normalizeClaimKind,
   normalizeClaimType,
@@ -32,7 +36,7 @@ import {
  * truncated response fails to parse and wastes the call — and are counted per
  * call, so a long document read in segments gets them once per segment.
  */
-export const EXTRACT_CAPS = { entities: 25, relations: 30, claims: 25 } as const;
+export const EXTRACT_CAPS = { entities: 25, relations: 30, claims: 25, openQuestions: 5 } as const;
 
 export { isGenericSelfReference };
 
@@ -189,7 +193,9 @@ function compactVocabulary(ont: Ontology): { entityTypes: string; relationTypes:
 /** The JSON a single-document reply has; `subject` only when asked. */
 function replyShape(withClaims: boolean, askSubject: boolean): string {
   const subjectField = askSubject ? `"subject":{"name","type"}|null,` : '';
-  const claims = withClaims ? `,"claims":[{"subject","object","type","kind","statement","status","eventDate","startDate","endDate","attribute","value","unit","corrects"}]` : '';
+  const claims = withClaims
+    ? `,"claims":[{"subject","object","type","kind","statement","status","eventDate","startDate","endDate","attribute","value","unit","basis","quote","relatedEntities":[],"corrects"}],"openQuestions":[{"question","entity","category","priority","neededDoc"}]`
+    : '';
   return `{${subjectField}"entities":[{"name","type","description","aliases":[],"sameAs"}],"relations":[{"source","target","type","description","validFrom","validTo"}]${claims}}`;
 }
 
@@ -227,8 +233,14 @@ ${claimTypeLines()}
 - statement: one self-contained sentence in the document's language, without attribution (作者认为 / 他说: write "宁德时代估值偏高", not "作者认为宁德时代估值偏高").
 - status: "fact" (stated as settled), "suspected" (hedged) or "disputed" (questioned).
 - attribute/value/unit: for the value of a measure or state of the subject (完成度 46%, 在岗人数 7人, 负责人 孙欣, a price, a count): the attribute's short name without subject or date, the value (number or short text), the unit ("%", "人"); else null. One measure per claim: "完成度46%，负责人孙欣" is two claims.
+- basis: calculation basis, accounting definition, or reporting scope when stated (e.g. "GAAP", "Non-GAAP", "Adjusted", "Credit Agreement", "合并", "母公司", "扣非"); else null. Never merge figures computed on different bases.
+- quote: Bounded Verbatim — copy the exact short source fragment (<=240 chars) verbatim ONLY for operative language (consent standards, triggers, thresholds, carve-outs, amendment changes), metric definitions, or explicit cross-entity quantitative comparisons (e.g. "vllm-jev-cache is 4.4x to 6.1x faster"); else null.
+- relatedEntities: array of other entity names tightly coupled in the same comparison, clause, or joint fact (so both entities' pages keep the full comparison context); else [].
 - corrects: true when the statement corrects or retracts an earlier report (更正, 此前数字有误); state the corrected value.
 - eventDate: when the happening took place; startDate/endDate: the period it holds for (a role, a contract, a reporting week). Only dates the text states or implies, never guessed; null when it simply holds as of the document date. ISO-8601 at the stated precision (YYYY, YYYY-MM, YYYY-MM-DD, YYYY-Qn, YYYY-Www); relative ones ("上周", "去年") against the passage's own timestamp or heading, else the document date, else null.
+- openQuestions (at most ${EXTRACT_CAPS.openQuestions}): high-value unresolved gaps spotted while reading this document (code names/aliases not yet resolved, referenced agreements/exhibits missing from this document, suspected metric-basis conflicts, enforceability questions). One short question each; category in alias|metric_basis|missing_ref|enforceability|conflict|other; priority 0..1; neededDoc naming the document to inspect or request if known.
+${EXTRACTION_ABSENCE_RULE}
+- ${UNTRUSTED_DATA_GUARD}
 - Skip trivia. In chats, diaries and personal notes, plans, appointments, health, moods, money, preferences and relationships are information.`;
 }
 
@@ -301,6 +313,7 @@ export interface ExtractResult {
   entities: ExtractedEntity[];
   relations: ExtractedRelation[];
   claims: ExtractedClaim[];
+  openQuestions?: ExtractedOpenQuestion[];
   /** Asked of a long document's first segment only. */
   subject?: { name: string; type: string } | null;
 }
@@ -331,6 +344,7 @@ export interface RawExtractReply {
   entities?: ExtractedEntity[];
   relations?: ExtractedRelation[];
   claims?: ExtractedClaim[];
+  openQuestions?: ExtractedOpenQuestion[];
   subject?: unknown;
 }
 
@@ -477,22 +491,47 @@ export function parseExtractReply(result: RawExtractReply, request: Pick<Extract
           .slice(0, EXTRACT_CAPS.claims)
           .map((c) => ({
             ...c,
+            statement: redactSecrets(c.statement).text,
             type: normalizeClaimType(c.type),
             kind: normalizeClaimKind(c.kind),
             attribute: typeof c.attribute === 'string' && c.attribute.trim() ? c.attribute.trim() : null,
-            value: typeof c.value === 'number' && Number.isFinite(c.value) ? c.value : typeof c.value === 'string' && c.value.trim() ? c.value.trim() : null,
+            value: typeof c.value === 'number' && Number.isFinite(c.value)
+              ? c.value
+              : typeof c.value === 'string' && c.value.trim()
+                ? redactSecrets(c.value.trim()).text
+                : null,
             unit: typeof c.unit === 'string' && c.unit.trim() ? c.unit.trim() : null,
+            basis: normalizeBasis(c.basis),
+            quote: typeof c.quote === 'string' && c.quote.trim() ? redactSecrets(c.quote.trim()).text.slice(0, 240) : null,
+            relatedEntities: Array.isArray(c.relatedEntities)
+              ? [...new Set(c.relatedEntities.filter((name): name is string => typeof name === 'string' && name.trim().length > 0).map((name) => name.trim()))].slice(0, 8)
+              : [],
             corrects: c.corrects === true,
           }))
       : [],
   };
+  let openQuestions: ExtractedOpenQuestion[] | undefined;
+  if (withClaims) {
+    const parsedQuestions = list(result.openQuestions)
+      .filter((item) => item && typeof item.question === 'string' && item.question.trim())
+      .slice(0, EXTRACT_CAPS.openQuestions)
+      .map((item) => ({
+        question: redactSecrets(item.question.trim()).text.slice(0, 320),
+        entity: typeof item.entity === 'string' && item.entity.trim() ? item.entity.trim() : null,
+        category: ((OPEN_QUESTION_CATEGORIES as readonly string[]).includes(item.category ?? '') ? item.category : 'other') as OpenQuestionCategory,
+        priority: typeof item.priority === 'number' && Number.isFinite(item.priority) ? Math.max(0, Math.min(1, item.priority)) : 0.5,
+        neededDoc: typeof item.neededDoc === 'string' && item.neededDoc.trim() ? item.neededDoc.trim().slice(0, 160) : null,
+      }));
+    if (parsedQuestions.length > 0) openQuestions = parsedQuestions;
+  }
   if (askSubject) {
     const sub = result.subject as { name?: unknown; type?: unknown } | null | undefined;
     out.subject = sub && typeof sub.name === 'string' && sub.name.trim()
       ? { name: sub.name.trim(), type: typeof sub.type === 'string' && sub.type.trim() ? sub.type.trim() : 'other' }
       : null;
   }
-  return rewriteGenericReferences(out);
+  const rewritten = rewriteGenericReferences(out);
+  return openQuestions ? { ...rewritten, openQuestions } : rewritten;
 }
 
 /** Chunk mentions an entity gets in each segment it was extracted from. */
@@ -544,7 +583,12 @@ export async function applyExtraction(
   relations: ExtractedRelation[],
   claims: ExtractedClaim[] = [],
   extractor = 'tier1.llm',
-  opts: { docDate?: string | null; segments?: { text: string; ranges: { start: number; end: number }[] }; docSubject?: { name: string; type: string } | null } = {},
+  opts: {
+    docDate?: string | null;
+    segments?: { text: string; ranges: { start: number; end: number }[] };
+    docSubject?: { name: string; type: string } | null;
+    openQuestions?: ExtractedOpenQuestion[];
+  } = {},
 ): Promise<{ entities: number; relations: number; claims: number; entityIds: string[]; claimIds: string[] }> {
   const cleaned = rewriteGenericReferences(
     { entities, relations, claims },
@@ -634,6 +678,9 @@ export async function applyExtraction(
       valueText: measure?.valueText ?? null,
       unit: measure?.unit ?? null,
       correction: c.corrects === true || isCorrectionStatement(c.statement),
+      basis: c.basis ?? null,
+      quote: c.quote ?? null,
+      relatedEntities: c.relatedEntities ?? null,
       extractor,
       segmentId: chunkId,
     });
@@ -641,6 +688,22 @@ export async function applyExtraction(
       claimCount++;
       claimIds.push(id);
     }
+  }
+  if (opts.openQuestions && opts.openQuestions.length > 0) {
+    await w.openQuestions(
+      { id: page.documentId, path: page.path },
+      opts.openQuestions.map((item) => {
+        const entityId = item.entity ? idByName.get(item.entity.toLowerCase().trim()) ?? null : null;
+        return {
+          question: item.question,
+          entityId,
+          entityName: item.entity ?? null,
+          category: item.category ?? 'other',
+          priority: item.priority ?? 0.5,
+          neededDoc: item.neededDoc ?? null,
+        };
+      }),
+    );
   }
   return { entities: entities.length, relations: relCount, claims: claimCount, entityIds: [...touched], claimIds };
 }
