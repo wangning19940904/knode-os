@@ -34,7 +34,7 @@ import { AGENT_BUDGET, agentBudget } from './systems/agents.js';
 import { describeDatabase, EVAL_POOL_MAX, evalDatabase, orphanedEvalSchemas, sameDatabase } from './database.js';
 import { EvalRootPlacement, evalRootDir, evalRunId, initEvalRoot, liveDatabase, newEvalManifest, placeEvalWorkspace, readEvalManifest, readWorkspacePointer, WORKSPACE_POINTER, writeEvalManifest, writeWorkspacePointer } from './root.js';
 import { SCHEMA_VERSION } from '../store/migrations.js';
-import { makeSystems } from './systems/index.js';
+import { makeSystems, SYSTEMS } from './systems/index.js';
 import { removeHeldTempDirs, sweepStaleTempDirs } from './tmp.js';
 import { boundedOutputs, boundedTrace } from './trace.js';
 import { SystemEnv, SystemUnderTest, taggedEmbedder } from './systems/types.js';
@@ -628,6 +628,7 @@ export async function runEval(opts: RunOptions): Promise<RunResult> {
       listBatchSize: opts.judgeListBatch,
       served: (model) => servedGuard?.served(model),
       panelOnDisagree,
+      dedupCanonical: true,
     });
     const models = { model: opts.model ?? '', buildEffort: opts.buildEffort ?? 'low', answerEffort: opts.answerEffort ?? 'medium' };
     judge.audit(judgeAuditFor(opts.judgeAudit, seed, store));
@@ -1229,7 +1230,18 @@ export async function scoreRun(runDir: string, opts: { judgeProvider?: string; j
       family, model: opts.judgeModel ?? '', effort: agent?.effort ?? null,
       eligible, backend: agent ? `${agent.family}-cli:${agent.model}` : null,
     });
-    const judge = new Judge({ client, meter, quota, cacheFile: path.join(store.cacheDir(), 'judge.jsonl'), width: judgeWidth(remote, family, eligible, judgeCap(opts, placement)), listBatchSize: opts.judgeListBatch, served: (model) => servedGuard.served(model) });
+    const panelOnDisagree = process.env.KNODE_EVAL_JUDGE_PANEL !== '0';
+    const judge = new Judge({
+      client,
+      meter,
+      quota,
+      cacheFile: path.join(store.cacheDir(), 'judge.jsonl'),
+      width: judgeWidth(remote, family, eligible, judgeCap(opts, placement)),
+      listBatchSize: opts.judgeListBatch,
+      served: (model) => servedGuard.served(model),
+      panelOnDisagree,
+      dedupCanonical: true,
+    });
     for (const pack of packs) {
       for (const t of pack.tasks) tasks.set(`${pack.manifest.id}|${t.id}`, t);
       const docs = new Set(pack.docs.map((d) => d.path));
@@ -1237,7 +1249,14 @@ export async function scoreRun(runDir: string, opts: { judgeProvider?: string; j
       corpusDocs.set(pack.manifest.id, docs);
     }
     judge.audit(judgeAuditFor(opts.judgeAudit, meta!.seed, store));
-    const citing = new Set(makeSystems(meta!.systems).filter((s) => s.answers && s.kind !== 'reference' && s.cites !== false).map((s) => s.id));
+    const citing = new Set(
+      meta!.systems.filter((id) => {
+        const factory = SYSTEMS[id];
+        if (!factory) return id !== 'closed-book' && id !== 'long-context';
+        const sys = factory();
+        return sys.answers && sys.kind !== 'reference' && sys.cites !== false;
+      }),
+    );
     // the scoring's own slots start last: anything above that throws leaves none behind
     if (placement.local) remote.startLocal(placement.local);
     return scoreAnswers(store, judge, { tasks, corpusDocs, citing, decoys: { perPack: opts.judgeDecoys ?? 0, seed: meta!.seed } }, opts.onProgress, meter);
@@ -1372,7 +1391,7 @@ async function answerAll(
   // an answer that ended in an error is asked again on resume (a timeout, a backend that was down)
   const todo = tasks.filter((t) => {
     const prev = store.answer(answerKey(env.pack.manifest.id, s.id, t.id, fraction, seed, batch, repeat));
-    return !prev || Boolean(prev.error);
+    return !prev || Boolean(prev.error) || (!prev.capped && !prev.text.trim());
   });
   if (!todo.length) return;
   progress(`[${env.pack.manifest.id}/${s.id}] answering ${todo.length} tasks${repeat > 1 ? ` (repeat ${repeat})` : ''}`);
@@ -1410,6 +1429,9 @@ async function answerAll(
           usage: meter.usage(matchesTask, startMark), ms: Date.now() - t0,
           ...placed(),
         };
+        if (!rec.error && !rec.cancelled && !rec.capped && !rec.text.trim()) {
+          rec.error = 'empty answer: system returned no output';
+        }
       } catch (err) {
         rec = {
           key, pack: env.pack.manifest.id, system: s.id, taskId: task.id, ...(batch ? { batch } : {}), at: new Date().toISOString(),

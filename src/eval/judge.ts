@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { LlmClient } from '../llm/client.js';
 import type { CallUsage } from '../llm/usage.js';
 import { Meter } from './meter.js';
-import { extractFinalAnswer } from './metrics/text.js';
+import { extractFinalAnswer, normalizeAnswer } from './metrics/text.js';
 import { captureEither } from './placement.js';
 import { QuotaGuard } from './quota.js';
 
@@ -52,6 +52,12 @@ export interface JudgeOptions {
    * and take the 3-judge median score.
    */
   panelOnDisagree?: boolean;
+  /**
+   * When true, canonically identical answers for the same question/reference (or identical predicted/gold
+   * lists in `matchList`) share a single judge verdict so different systems cannot receive conflicting scores
+   * for the exact same normalized answer. Defaults to `Boolean(panelOnDisagree)`.
+   */
+  dedupCanonical?: boolean;
 }
 
 /**
@@ -166,6 +172,69 @@ export function canonicalListPairs(raw: unknown, predicted: number, gold: number
   return out;
 }
 
+/**
+ * Combine three independent list-matching verdicts by 2-of-3 pair majority.
+ * Across three valid 1-to-1 matchings, pairs receiving >=2 votes are guaranteed to remain 1-to-1.
+ */
+export function consensusListPairs(
+  passVerdicts: readonly [unknown, unknown, unknown],
+  predictedCount: number,
+  goldCount: number,
+): [number, number][] {
+  const pairVotes = new Map<string, { pair: [number, number]; votes: number }>();
+  for (const rawPairs of passVerdicts) {
+    for (const pair of canonicalListPairs(rawPairs, predictedCount, goldCount)) {
+      const key = `${pair[0]}:${pair[1]}`;
+      const existing = pairVotes.get(key);
+      if (existing) existing.votes += 1;
+      else pairVotes.set(key, { pair, votes: 1 });
+    }
+  }
+  const majority = [...pairVotes.values()]
+    .filter((entry) => entry.votes >= 2)
+    .map((entry) => entry.pair);
+  return canonicalListPairs(majority, predictedCount, goldCount);
+}
+
+const EXPLICIT_FINAL_ANSWER_RE = /(?:^|\n)\s*(?:\*\*)?(?:final answer|最终答案)(?:\*\*)?\s*[:：]\s*([\s\S]*?)(?=\n\s*\n|$)/gi;
+
+function explicitFinalAnswer(text: string): string | null {
+  const matches = [...text.matchAll(EXPLICIT_FINAL_ANSWER_RE)];
+  const last = matches.at(-1)?.[1]?.trim();
+  return last && last.length > 0 ? last : null;
+}
+
+export function canonicalGradeKey(item: GradeItem): string {
+  const taskPart = `${item.question}\u0000${item.reference ?? ''}\u0000${item.expectAbstain ? 1 : 0}\u0000${(item.keypoints ?? []).join('\u0001')}`;
+  const hasKeypoints = Boolean(item.keypoints?.length);
+  const shortRef = !item.expectAbstain && !hasKeypoints && Boolean(item.reference) && item.reference!.trim().length <= 120;
+  const finalLine = shortRef ? explicitFinalAnswer(item.answer) : null;
+  if (finalLine) {
+    const normFinal = normalizeAnswer(finalLine);
+    if (normFinal.length > 0 && normFinal.length <= 80 && !ABSTAIN_HINT.test(finalLine)) {
+      return `${taskPart}\u0000final:${normFinal}`;
+    }
+  }
+  return `${taskPart}\u0000full:${normalizeAnswer(item.answer.slice(0, 6000))}`;
+}
+
+function canonicalListKey(item: { predicted: string[]; gold: string[] }): string {
+  return JSON.stringify([
+    item.predicted.map((entry) => normalizeAnswer(entry.slice(0, 400))),
+    item.gold.map((entry) => normalizeAnswer(entry.slice(0, 400))),
+  ]);
+}
+
+function permutedIndices(length: number, tag: string, id: string): number[] {
+  if (length <= 1) return length === 1 ? [0] : [];
+  const order = Array.from({ length }, (_, idx) => idx).sort(
+    (left, right) => fraction(tag, id, left) - fraction(tag, id, right) || left - right,
+  );
+  const unchanged = order.every((origIdx, pos) => origIdx === pos);
+  if (!unchanged) return order;
+  return length === 2 ? [1, 0] : [...order.slice(1), order[0]];
+}
+
 /** Items audited at most for a verdict's second part (`audited`'s `also`). */
 const AUDIT_ALSO_MAX = 40;
 
@@ -186,12 +255,14 @@ export class Judge {
   private readonly cache = new Map<string, unknown>();
   private readonly batchSize: number;
   private readonly listBatchSize: number;
+  private readonly dedupCanonical: boolean;
   /** One gate for every call of this judge, whichever `batch()` asked for it. */
   private readonly gate: Gate;
 
   constructor(private readonly opts: JudgeOptions) {
     this.batchSize = opts.batchSize ?? 8;
     this.listBatchSize = Math.max(1, Math.trunc(opts.listBatchSize ?? 1));
+    this.dedupCanonical = Boolean(opts.dedupCanonical ?? opts.panelOnDisagree);
     this.gate = new Gate(opts.width ?? (() => opts.concurrency ?? 2), opts.widthCheckMs);
     if (opts.cacheFile && fs.existsSync(opts.cacheFile)) {
       for (const line of fs.readFileSync(opts.cacheFile, 'utf8').split('\n')) {
@@ -368,7 +439,29 @@ export class Judge {
   async gradeAnswers(items: GradeItem[]): Promise<Verdicts<GradeVerdict>> {
     const mix = items.length ? this.decoys : null;
     if (mix) this.decoys = null;
-    const asked = mix ? mixIn(items, mix.items) : items;
+    const canonicalGroups = new Map<string, { rep: GradeItem; members: GradeItem[] }>();
+    let activeItems: GradeItem[];
+    if (this.dedupCanonical && items.length > 1) {
+      for (const item of items) {
+        const key = canonicalGradeKey(item);
+        const group = canonicalGroups.get(key);
+        if (group) {
+          group.members.push(item);
+          if (
+            item.answer.length < group.rep.answer.length ||
+            (item.answer.length === group.rep.answer.length && item.id.localeCompare(group.rep.id) < 0)
+          ) {
+            group.rep = item;
+          }
+        } else {
+          canonicalGroups.set(key, { rep: item, members: [item] });
+        }
+      }
+      activeItems = [...canonicalGroups.values()].map((group) => group.rep);
+    } else {
+      activeItems = items;
+    }
+    const asked = mix ? mixIn(activeItems, mix.items) : activeItems;
     const render = (i: GradeItem) => ({
       question: i.question,
       ...(i.expectAbstain ? { expectAbstain: true } : { reference: i.reference }),
@@ -386,18 +479,18 @@ export class Judge {
       if (v !== undefined) mix!.record(d, v);
     }
     // Deterministic numeric/unit equivalence rescue: prevents judge noise on exact unit conversions or minor rounding (e.g., 5,297.97 m vs 17,382 ft).
-    for (const item of items) {
+    for (const item of activeItems) {
       const cur = raw.get(item.id);
       if (!cur || cur.score === 2 || cur.abstained) continue;
       const det = deterministicNumericGrade(item);
       if (det) raw.set(item.id, det);
     }
     // 3-judge median panel on disagreed or borderline (score === 1) items to suppress batch-order variance.
-    if (this.opts.panelOnDisagree && items.length > 0) {
+    if (this.opts.panelOnDisagree && activeItems.length > 0) {
       const groupScores = new Map<string, Set<number>>();
       const groupKey = (item: GradeItem) =>
         `${item.question}\u0000${item.reference ?? ''}\u0000${item.expectAbstain ? 1 : 0}`;
-      for (const item of items) {
+      for (const item of activeItems) {
         const v = raw.get(item.id);
         if (!v) continue;
         const key = groupKey(item);
@@ -408,7 +501,7 @@ export class Judge {
         }
         scores.add(v.score);
       }
-      const flagged = items.filter((item) => {
+      const flagged = activeItems.filter((item) => {
         const v = raw.get(item.id);
         if (!v) return false;
         if (v.reason?.startsWith('numeric/unit match:')) return false;
@@ -439,8 +532,17 @@ export class Judge {
     // two grades agree on the score; the second is clamped as the first was. A key-points answer is scored by the
     // key points the grade names (score/usage.ts), so those are audited too, as the set of points each pass named
     const points = (v: GradeVerdict, i: GradeItem) => [...new Set((Array.isArray(v.keypoints) ? v.keypoints.map(Number) : []).filter((k) => Number.isInteger(k) && k >= 0 && k < (i.keypoints?.length ?? 0)))].sort((x, y) => x - y);
-    await this.audited('grade', GRADE_SYSTEM, items, render, raw, (v) => clampScore(v.score), undefined, { kind: 'keypoints', applies: (i) => Boolean(i.keypoints?.length), view: points });
-    return raw;
+    await this.audited('grade', GRADE_SYSTEM, activeItems, render, raw, (v) => clampScore(v.score), undefined, { kind: 'keypoints', applies: (i) => Boolean(i.keypoints?.length), view: points });
+    if (canonicalGroups.size === 0) return raw;
+    const expanded: Verdicts<GradeVerdict> = new Map();
+    for (const group of canonicalGroups.values()) {
+      const repVerdict = raw.get(group.rep.id);
+      if (!repVerdict) continue;
+      for (const member of group.members) {
+        expanded.set(member.id, { ...repVerdict, keypoints: [...repVerdict.keypoints] });
+      }
+    }
+    return expanded;
   }
 
   async factPresent(items: { id: string; fact: string; units: string[] }[]): Promise<Verdicts<{ present: boolean; unit?: number }>> {
@@ -474,12 +576,104 @@ export class Judge {
    * one-to-one matchings the two replies come to (`canonicalListPairs`), not the order they were written in.
    */
   async matchList(items: { id: string; predicted: string[]; gold: string[] }[]): Promise<Verdicts<{ pairs: [number, number][] }>> {
-    const render = (i: (typeof items)[number]) => ({
+    type ListItem = { id: string; predicted: string[]; gold: string[] };
+    const canonicalGroups = new Map<string, { rep: ListItem; members: ListItem[] }>();
+    let activeItems: ListItem[];
+    if (this.dedupCanonical && items.length > 1) {
+      for (const item of items) {
+        const key = canonicalListKey(item);
+        const group = canonicalGroups.get(key);
+        if (group) {
+          group.members.push(item);
+          if (item.id.localeCompare(group.rep.id) < 0) group.rep = item;
+        } else {
+          canonicalGroups.set(key, { rep: item, members: [item] });
+        }
+      }
+      activeItems = [...canonicalGroups.values()].map((group) => group.rep);
+    } else {
+      activeItems = items;
+    }
+    const render = (i: ListItem) => ({
       predicted: i.predicted.map((p, n) => `${n}: ${p.slice(0, 400)}`),
       gold: i.gold.map((g, n) => `${n}: ${g.slice(0, 400)}`),
     });
-    const view = (v: { pairs?: unknown }, i: (typeof items)[number]) => canonicalListPairs(v?.pairs, i.predicted.length, i.gold.length);
-    return this.audited('list', LIST_MATCH_SYSTEM, items, render, await this.batch<(typeof items)[number], { pairs: [number, number][] }>('list', LIST_MATCH_SYSTEM, items, render, this.listBatchSize), view, this.listBatchSize);
+    const view = (v: { pairs?: unknown }, i: ListItem) => canonicalListPairs(v?.pairs, i.predicted.length, i.gold.length);
+    const raw = await this.batch<ListItem, { pairs: [number, number][] }>('list', LIST_MATCH_SYSTEM, activeItems, render, this.listBatchSize);
+    if (this.opts.panelOnDisagree && activeItems.length > 0) {
+      const goldCounts = new Map<string, Set<number>>();
+      const goldKey = (item: ListItem) => JSON.stringify(item.gold.map((entry) => entry.slice(0, 400)));
+      for (const item of activeItems) {
+        const verdict = raw.get(item.id);
+        if (!verdict) continue;
+        const matchedCount = canonicalListPairs(verdict.pairs, item.predicted.length, item.gold.length).length;
+        const key = goldKey(item);
+        let counts = goldCounts.get(key);
+        if (!counts) {
+          counts = new Set<number>();
+          goldCounts.set(key, counts);
+        }
+        counts.add(matchedCount);
+      }
+      const flagged = activeItems.filter((item) => {
+        const verdict = raw.get(item.id);
+        if (!verdict) return false;
+        const maxPossible = Math.min(item.predicted.length, item.gold.length);
+        if (maxPossible === 0) return false;
+        const matchedCount = canonicalListPairs(verdict.pairs, item.predicted.length, item.gold.length).length;
+        const counts = goldCounts.get(goldKey(item));
+        return (counts && counts.size > 1) || matchedCount < maxPossible;
+      });
+      if (flagged.length > 0) {
+        const perm2ById = new Map<string, number[]>();
+        const perm3ById = new Map<string, number[]>();
+        const order2 = [...flagged]
+          .sort((left, right) => fraction('list-panel2-order', left.id) - fraction('list-panel2-order', right.id))
+          .map((item) => {
+            const perm = permutedIndices(item.predicted.length, 'list-panel2-pred', item.id);
+            perm2ById.set(item.id, perm);
+            return { id: `${item.id}~p2`, predicted: perm.map((origIdx) => item.predicted[origIdx]), gold: item.gold };
+          });
+        const order3 = [...flagged]
+          .sort((left, right) => fraction('list-panel3-order', left.id) - fraction('list-panel3-order', right.id))
+          .map((item) => {
+            const perm = permutedIndices(item.predicted.length, 'list-panel3-pred', item.id);
+            perm3ById.set(item.id, perm);
+            return { id: `${item.id}~p3`, predicted: perm.map((origIdx) => item.predicted[origIdx]), gold: item.gold };
+          });
+        const [pass2, pass3] = await Promise.all([
+          this.batch<ListItem, { pairs: [number, number][] }>('list:panel2', LIST_MATCH_SYSTEM, order2, render, this.listBatchSize),
+          this.batch<ListItem, { pairs: [number, number][] }>('list:panel3', LIST_MATCH_SYSTEM, order3, render, this.listBatchSize),
+        ]);
+        const remapPairs = (rawPairs: unknown, perm: number[], goldCount: number): [number, number][] =>
+          canonicalListPairs(rawPairs, perm.length, goldCount).map(([permIdx, goldIdx]) => [perm[permIdx], goldIdx]);
+        for (const item of flagged) {
+          const verdict1 = raw.get(item.id);
+          const verdict2 = pass2.get(`${item.id}~p2`);
+          const verdict3 = pass3.get(`${item.id}~p3`);
+          const perm2 = perm2ById.get(item.id);
+          const perm3 = perm3ById.get(item.id);
+          if (verdict1 && verdict2 && verdict3 && perm2 && perm3) {
+            const pairs2 = remapPairs(verdict2.pairs, perm2, item.gold.length);
+            const pairs3 = remapPairs(verdict3.pairs, perm3, item.gold.length);
+            raw.set(item.id, {
+              pairs: consensusListPairs([verdict1.pairs, pairs2, pairs3], item.predicted.length, item.gold.length),
+            });
+          }
+        }
+      }
+    }
+    await this.audited('list', LIST_MATCH_SYSTEM, activeItems, render, raw, view, this.listBatchSize);
+    if (canonicalGroups.size === 0) return raw;
+    const expanded: Verdicts<{ pairs: [number, number][] }> = new Map();
+    for (const group of canonicalGroups.values()) {
+      const repVerdict = raw.get(group.rep.id);
+      if (!repVerdict) continue;
+      for (const member of group.members) {
+        expanded.set(member.id, { pairs: repVerdict.pairs.map(([predIdx, goldIdx]) => [predIdx, goldIdx]) });
+      }
+    }
+    return expanded;
   }
 
   async linkCorrect(items: { id: string; head: string; relation: string; tail: string; sources: string[] }[]): Promise<Verdicts<{ correct: boolean }>> {

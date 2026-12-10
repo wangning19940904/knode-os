@@ -87,6 +87,8 @@ export function apiProviderArgs(baseUrl: string): string[] {
  */
 export const CLOSING_TURN = 'You have reached your command budget. Run no more commands and call no more tools: answer the question now, from what you have already read, in the form the task asked for. If what you have read is not enough to be sure, give your best answer and say what is missing.';
 
+export const EMPTY_ANSWER_TURN = 'Your previous turn finished without producing a final response. Run no more commands and call no more tools: write your complete answer now from what you have already read, in the exact format the task requested. If the evidence is insufficient, state that plainly.';
+
 /** The closing turn is one model call; this bounds a hung one. */
 export const CLOSING_TIMEOUT_MS = 5 * 60_000;
 
@@ -484,7 +486,9 @@ async function runAgentOnce(opts: AgentRunOptions, api?: { baseUrl: string; apiK
     let stdout = '';
     let closingStdout = '';
     let closingRan = false;
+    let emptyRescueRan = false;
     let error: string | undefined;
+    const readTrimmed = (filePath: string) => (fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8').trim() : '');
     try {
       const command = cliCommand('codex-cli', opts.command ?? '');
       cmd = command;
@@ -500,6 +504,7 @@ async function runAgentOnce(opts: AgentRunOptions, api?: { baseUrl: string; apiK
         buffer = '';
         closingStdout = '';
         closingRan = false;
+        emptyRescueRan = false;
         const args = agentArgs(sessionOpts, outFile, catalog);
         if (api) args.splice(args.length - 1, 0, ...apiProviderArgs(api.baseUrl));
         const defaultTimeoutMs = maxSteps > 25
@@ -510,14 +515,19 @@ async function runAgentOnce(opts: AgentRunOptions, api?: { baseUrl: string; apiK
         });
         for (const id of trace.threads) threads.add(id);
         const thread = trace.threads[0];
-        if (trace.capped && closing !== null && thread && THREAD_ID_RE.test(thread) && !stopSignal?.aborted) {
+        const mainText = readTrimmed(outFile);
+        const needsCapClosing = trace.capped && closing !== null;
+        const needsEmptyRescue = !trace.capped && main.code === 0 && !mainText && closing !== null;
+        if ((needsCapClosing || needsEmptyRescue) && thread && THREAD_ID_RE.test(thread) && !stopSignal?.aborted) {
           // the closing turn: the same thread, resumed for its answer with nothing to run
           closingRan = true;
+          emptyRescueRan = needsEmptyRescue;
           buffer = '';
           const cargs = closingArgs(sessionOpts, thread, closingFile, catalog);
           if (api) cargs.splice(cargs.length - 2, 0, ...apiProviderArgs(api.baseUrl));
           try {
-            const c = await runProcess(command, cargs, closing, CLOSING_TIMEOUT_MS, {
+            const resumePrompt = needsCapClosing ? closing : EMPTY_ANSWER_TURN;
+            const c = await runProcess(command, cargs, resumePrompt, CLOSING_TIMEOUT_MS, {
               cwd: opts.cwd, ...(env ? { env } : {}), onSpawn: (p) => (child = p), onStdout: feed,
             });
             closingStdout = c.stdout;
@@ -534,10 +544,9 @@ async function runAgentOnce(opts: AgentRunOptions, api?: { baseUrl: string; apiK
     }
     // the main turn and the closing turn of one thread: Codex's last report is the thread's total (src/llm/usage.ts)
     const events = readCodexEvents(closingStdout ? `${stdout}\n${closingStdout}` : stdout);
-    const read = (f: string) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim() : '');
-    const closingText = closingRan && trace.closing && !trace.closingTools ? read(closingFile) : '';
+    const closingText = closingRan && trace.closing && !trace.closingTools ? readTrimmed(closingFile) : '';
     // a capped session's answer is its closing turn's; with none (a builder), what the stop left
-    const text = trace.capped && closing !== null ? closingText : read(outFile);
+    const text = trace.capped && closing !== null ? closingText : (readTrimmed(outFile) || (emptyRescueRan ? closingText : ''));
     const closingOutcome: ClosingOutcome | undefined = !trace.capped || closing === null ? undefined
       : !closingRan ? 'not-run' : trace.closingTools ? 'used-a-tool' : closingText ? 'answered' : 'no-answer';
     // killed by a signal (not at its step cap), or ended with nothing at all while the run was stopping: cancelled, asked again on resume
@@ -546,6 +555,9 @@ async function runAgentOnce(opts: AgentRunOptions, api?: { baseUrl: string; apiK
     const cancelled = !trace.capped
       ? (killed ? `cancelled: codex was killed by ${killed}` : empty && stopSignal?.aborted ? 'cancelled: the session ended with nothing while the run was stopping' : null)
       : closing !== null && !text && stopSignal?.aborted ? 'cancelled: the run stopped before the session\'s closing turn answered' : null;
+    const emptyError = !trace.capped && !cancelled && !error && !text && closing !== null
+      ? 'empty answer: session completed with no output'
+      : undefined;
     return {
       text,
       usage: events.usage,
@@ -557,7 +569,7 @@ async function runAgentOnce(opts: AgentRunOptions, api?: { baseUrl: string; apiK
       leaked: [...new Set(trace.leaked)],
       filesTouched: [...trace.touched],
       ms: Date.now() - t0,
-      ...(cancelled ? { error: cancelled, cancelled: true } : error && !text ? { error } : {}),
+      ...(cancelled ? { error: cancelled, cancelled: true } : error && !text ? { error } : emptyError ? { error: emptyError } : {}),
     };
   } finally {
     stopSignal?.removeEventListener('abort', onStop);

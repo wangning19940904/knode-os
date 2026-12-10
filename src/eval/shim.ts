@@ -307,7 +307,7 @@ export function shimState(opts: { cacheDir?: string; slots?: number; embeddingTo
 
 /** A task id's repeat marker (`<task>~r<n>`, `eval run --repeat`): part of a reply's cache key, so a repeat asks again. */
 export function repeatOf(task: string | undefined): string | null {
-  return task ? /~r\d+$/.exec(task)?.[0] ?? null : null;
+  return task ? /(?:~r\d+|~try\d+)+$/.exec(task)?.[0] ?? null : null;
 }
 
 export interface ShimOptions {
@@ -444,7 +444,7 @@ export async function startShim(opts: ShimOptions): Promise<Shim> {
             const r = opts.backend.selfLimiting ? await opts.backend.complete(request) : await slots.run(() => opts.backend.complete(request));
             const backend = r.backend ?? opts.backend.label;
             reply = { k: key, text: r.text, usage: r.usage, model: r.model, ms: Date.now() - t0, ...(r.worker ? { worker: r.worker } : {}), backend };
-            replies.put(reply);
+            if (reply.text.trim()) replies.put(reply);
             opts.meter.record({ ...tag, model: r.model, ms: reply.ms, ok: true, replayed: false, usage: r.usage, ...(r.worker ? { worker: r.worker } : {}), ...(r.pool ? { pool: r.pool } : {}), backend });
           } catch (err) {
             opts.meter.record({ ...tag, model: opts.backend.label, ms: Date.now() - t0, ok: false, replayed: false, usage: (err as { usage?: CallUsage | null }).usage ?? null, backend: opts.backend.label });

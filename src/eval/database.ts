@@ -226,17 +226,27 @@ export async function cloneSchema(cfg: DatabaseConfig, from: string, ws: string,
     for (const idx of secondaryIndexes) {
       await client.query(`DROP INDEX ${quoteIdent(to)}.${quoteIdent(idx.index_name)}`);
     }
-    for (const t of order) {
-      if (added.includes(t)) continue;
-      const cols = (await client.query<{ name: string; identity: string }>(
+    for (const table of order) {
+      if (added.includes(table)) continue;
+      const targetCols = (await client.query<{ name: string; identity: string }>(
         `SELECT a.attname AS name, a.attidentity AS identity FROM pg_attribute a
          WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' ORDER BY a.attnum`,
-        [`${quoteIdent(to)}.${quoteIdent(t)}`],
+        [`${quoteIdent(to)}.${quoteIdent(table)}`],
       )).rows;
-      const list = cols.map((c) => quoteIdent(c.name)).join(', ');
-      const overriding = cols.some((c) => c.identity === 'a') ? ' OVERRIDING SYSTEM VALUE' : '';
-      const r = await client.query(`INSERT INTO ${quoteIdent(to)}.${quoteIdent(t)} (${list})${overriding} SELECT ${list} FROM ${quoteIdent(from)}.${quoteIdent(t)}`);
-      rows += r.rowCount ?? 0;
+      const sourceColNames = new Set((await client.query<{ name: string }>(
+        `SELECT a.attname AS name FROM pg_attribute a
+         WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''`,
+        [`${quoteIdent(from)}.${quoteIdent(table)}`],
+      )).rows.map((row) => row.name));
+      const removedCols = [...sourceColNames].filter((name) => !targetCols.some((col) => col.name === name));
+      if (removedCols.length > 0) {
+        throw new Error(`the reused build's table ${table} has columns this version removed (${removedCols.join(', ')})`);
+      }
+      const cols = targetCols.filter((col) => sourceColNames.has(col.name));
+      const list = cols.map((col) => quoteIdent(col.name)).join(', ');
+      const overriding = cols.some((col) => col.identity === 'a') ? ' OVERRIDING SYSTEM VALUE' : '';
+      const inserted = await client.query(`INSERT INTO ${quoteIdent(to)}.${quoteIdent(table)} (${list})${overriding} SELECT ${list} FROM ${quoteIdent(from)}.${quoteIdent(table)}`);
+      rows += inserted.rowCount ?? 0;
     }
     if (secondaryIndexes.length > 0) {
       await client.query(`SET LOCAL maintenance_work_mem = '512MB'`);

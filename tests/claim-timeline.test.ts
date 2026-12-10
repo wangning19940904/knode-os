@@ -62,6 +62,38 @@ describe('foldTimeline', () => {
     ]);
     expect(entries.map((e) => [e.kind, e.head.on, e.members.length])).toEqual([['repeat', '2024-01-05', 2], ['single', '2024-03-05', 1], ['single', '2024-03-05', 1]]);
   });
+
+  it('folds ongoing-open phrases without status attribute or with variant status attributes while keeping transitions', () => {
+    const entries = foldTimeline([
+      row({ on: '2025-03-03', type: 'risk', statement: '王芳提出风险R-115。' }),
+      row({ on: '2025-03-10', type: 'risk', statement: '2025年第10周：R-115尚未关闭，由江凯跟进。' }),
+      row({ on: '2025-03-17', type: 'risk', statement: 'R-115仍未关闭，继续跟进。', attribute: 'risk_status', value_text: '尚未关闭，由江凯跟进' }),
+      row({ on: '2025-03-24', type: 'risk', statement: 'R-115 still open, pending follow-up.', attribute: '跟进状态', value_text: 'in progress' }),
+      row({ on: '2025-04-07', type: 'risk', statement: 'R-115尚未关闭，转由李华跟进。' }),
+      row({ on: '2025-05-01', type: 'risk', statement: 'R-115已关闭。', attribute: 'status', value_text: 'closed' }),
+    ]);
+    expect(entries.map((e) => [e.kind, e.head.on, e.members.length])).toEqual([
+      ['single', '2025-03-03', 1],
+      ['repeat', '2025-03-10', 3],
+      ['single', '2025-04-07', 1],
+      ['single', '2025-05-01', 1],
+    ]);
+  });
+
+  it('folds statement-only weekly boilerplate differing only by week prefix without merging distinct target dates', () => {
+    const entries = foldTimeline([
+      row({ on: '2025-03-10', statement: '2025年第10周：星河项目按计划推进。' }),
+      row({ on: '2025-03-17', statement: '2025年第11周：星河项目按计划推进。' }),
+      row({ on: '2025-03-24', statement: '2025-W12: 星河项目按计划推进。' }),
+      row({ on: '2025-04-01', statement: '星河项目计划于2025-06-30上线。' }),
+      row({ on: '2025-04-15', statement: '星河项目计划于2025-07-15上线。' }),
+    ]);
+    expect(entries.map((e) => [e.kind, e.head.on, e.members.length])).toEqual([
+      ['repeat', '2025-03-10', 3],
+      ['single', '2025-04-01', 1],
+      ['single', '2025-04-15', 1],
+    ]);
+  });
 });
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'knode-claim-timeline-'));

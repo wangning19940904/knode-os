@@ -89,6 +89,8 @@ describe('preflight knowledge map', () => {
     expect(formatted).toContain('`raw/docs/chat/w01-2026-03-03-3.md` (2026-03-03) [lexical+semantic]');
     expect(formatted).toContain('"3月3日聊天"');
     expect(formatted).toContain('look-alike');
+    expect(formatted).toContain('Anti-early-stop rule');
+    expect(formatted).toContain('distinct state transitions/milestones');
     expect(formatted).toContain('showing 1 of 18');
     expect(formatted).toContain('远帆数据 — 营收: 2025Q4=12.5亿元');
 
