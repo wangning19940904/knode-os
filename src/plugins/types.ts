@@ -99,6 +99,8 @@ export interface ConverterInput {
   vision?: VisionModel;
   maxPdfPages?: number;
   maxImageDimension?: number;
+  /** Optional context from parent Markdown document(s) that embed this asset. */
+  hostContext?: string;
 }
 
 /**

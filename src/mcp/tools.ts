@@ -1,6 +1,9 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { AppContext } from '../context.js';
+import { resolveRoutedLlmConfig, routeTargets } from '../config.js';
+import { LlmClient } from '../llm/client.js';
+import { inspectVisualAsset } from '../ingest/visual-inspect.js';
 import { runSourceQuery } from '../datasource/execute.js';
 import { MAX_FILE_BYTES } from '../constants.js';
 import { assertNotPrivate, assertSourcePath, assertWritablePath, cleanRelPath, grepAnswer, listTree, safePath, writeFileText } from '../fs/files.js';
@@ -1053,6 +1056,31 @@ export function registerKnodeTools(target: McpServer, ctx: AppContext, opts: Kno
       }
       // one shape, cut or not: {matches, total}, and `cut` when the matches are a sample of what matches
       return json(grepAnswer(grepAcross(ctx, { pattern, paths: roots, maxMatches, maxPerFile: max_per_file })));
+    },
+  );
+
+  server.registerTool(
+    'knode_inspect_image',
+    {
+      title: 'Inspect an original image or PDF page visually',
+      description: 'Run targeted vision verification on an original image (.png/.jpg/.webp/etc.) or specific page(s) of a PDF (.pdf) under raw/docs/. Use this AFTER locating the candidate file or page via compiled sidecars, wiki pages, or search, whenever you need to verify fine-grained numbers, chart bars/axes, diagram arrows/conditions, handwritten notes, or ambiguous OCR details directly from the source visual.',
+      inputSchema: {
+        path: z.string().describe('Path to an image or PDF file under raw/docs/ (e.g. "raw/docs/diagrams/arch.png" or "diagrams/arch.png")'),
+        question: z.string().min(1).describe('Focused visual question specifying what to read or verify in the image/page'),
+        page: z.number().int().min(1).optional().describe('1-based page number when inspecting a PDF (defaults to 1)'),
+        pages: z.array(z.number().int().min(1)).min(1).max(3).optional().describe('Up to 3 1-based page numbers when inspecting a multi-page PDF'),
+      },
+    },
+    async ({ path: rawPath, question, page, pages }) => {
+      const cleaned = cleanRelPath(rawPath);
+      const rel = cleaned.startsWith('raw/') ? cleaned : `raw/docs/${cleaned}`;
+      assertNotPrivate(rel);
+      const absPath = safePath(ctx.dataDir, rel);
+      const documentLlm = ctx.vision
+        ?? new LlmClient(resolveRoutedLlmConfig(ctx.config.llm, ctx.config.extraction.documentLlm, routeTargets(ctx.config)));
+      const vision = documentLlm.enabled ? documentLlm : ctx.llm;
+      const pageList = pages?.length ? pages : page !== undefined ? [page] : undefined;
+      return json(await inspectVisualAsset({ absPath, rel, question, pages: pageList, vision }));
     },
   );
 }

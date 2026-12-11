@@ -20,6 +20,7 @@ import {
   transcriptToMarkdown,
 } from './convert.js';
 import { pool } from '../pool.js';
+import { collectHostImageContexts } from './multimodal-context.js';
 import { loadSourceText, sha256, sha256File } from './source.js';
 
 /**
@@ -107,6 +108,13 @@ export async function prepareDocs(dataDir: string, opts: PrepareOptions = {}): P
   const failed = new Set<string>();
   const progress = opts.onProgress ?? (() => {});
   const normalizer = opts.normalizerVersion ?? NORMALIZER_VERSION;
+  // Drained first: walkFiles is a generator, and pooled workers would race it.
+  const raws = rawDocsUnder(dataDir, opts.prefixes);
+  const allRaws = opts.prefixes?.length ? rawDocsUnder(dataDir, undefined) : raws;
+  const hostContexts = collectHostImageContexts(dataDir, allRaws, (rel) => {
+    const orig = originalOfTranscript(rel);
+    return Boolean(orig && isFile(dataDir, orig));
+  });
 
   // The whole per-file job, so the pool below can hold several conversions
   // open at once. Sharing the counters is safe: each `stats.x++` is a
@@ -132,11 +140,17 @@ export async function prepareDocs(dataDir: string, opts: PrepareOptions = {}): P
     const transcriptRel = convertible ? transcriptPathFor(rawRel) : null;
     const transcript = transcriptRel && isFile(dataDir, transcriptRel) ? fs.readFileSync(safePath(dataDir, transcriptRel)) : null;
     const variant = convertible && !transcript ? await conversionVariant(abs, rawRel, opts) : null;
-    const cacheKey = convertible ? (transcript ? transcriptCacheKey(transcript) : conversionCacheKey(opts, rawRel, variant)) : undefined;
+    const hostContext = convertible && !transcript ? hostContexts.get(rawRel) : undefined;
+    const fileOpts = hostContext ? { ...opts, hostContext } : opts;
+    const cacheKey = convertible ? (transcript ? transcriptCacheKey(transcript) : conversionCacheKey(fileOpts, rawRel, variant)) : undefined;
     const sameSource = meta !== null && meta.sourceSha256 === sourceSha;
     const sameConversion = !convertible || (meta?.conversion?.key === cacheKey && hasContent(dataDir, rawRel));
 
-    if (meta && sameSource && sameConversion && meta.normalizer === normalizer) {
+    // Text files that embed converted images may change indexed content when a referenced image sidecar updates.
+    const textRecomputed = !convertible ? (loadSourceText(dataDir, rawRel, 'docs')?.text ?? '') : null;
+    const sameTextContent = textRecomputed === null || (meta !== null && meta.contentSha256 === sha256(textRecomputed));
+
+    if (meta && sameSource && sameConversion && sameTextContent && meta.normalizer === normalizer) {
       // a sidecar moved along with its file keeps everything but its rawPath
       if (meta.rawPath !== rawRel) writeSidecarPart(dataDir, rawRel, 'meta', { ...meta, rawPath: rawRel });
       if (meta.contentBytes > MAX_FILE_BYTES) {
@@ -168,7 +182,7 @@ export async function prepareDocs(dataDir: string, opts: PrepareOptions = {}): P
           content = normalizeCookedFrontmatter(normalizeAs, result.markdown, { at });
         } else {
           progress(`converting ${rawRel}`);
-          const result = await convertDocumentToMarkdown(abs, rawRel, opts);
+          const result = await convertDocumentToMarkdown(abs, rawRel, fileOpts);
           conversion = { key: cacheKey!, kind: result.kind, model: result.model, warnings: result.warnings.length ? result.warnings : undefined };
           content = normalizeCookedFrontmatter(normalizeAs, result.markdown, { producedBy: producedBy(conversion), at });
         }
@@ -176,7 +190,7 @@ export async function prepareDocs(dataDir: string, opts: PrepareOptions = {}): P
         content = storableText(content);
         writeContent(dataDir, rawRel, content);
       } else {
-        content = loadSourceText(dataDir, rawRel, 'docs')?.text ?? '';
+        content = textRecomputed ?? '';
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -209,9 +223,12 @@ export async function prepareDocs(dataDir: string, opts: PrepareOptions = {}): P
     stats.prepared++;
   };
 
-  // Drained first: walkFiles is a generator, and pooled workers would race it.
-  const raws = rawDocsUnder(dataDir, opts.prefixes);
-  await pool(raws, Math.max(1, opts.concurrency ?? 1), prepareOne);
+  // Prepare convertible assets (images/PDFs) before text files so Markdown files
+  // that embed local images see freshly generated sidecar summaries in loadSourceText.
+  const convertibleRaws = raws.filter((r) => isConvertibleFile(r));
+  const textRaws = raws.filter((r) => !isConvertibleFile(r));
+  await pool(convertibleRaws, Math.max(1, opts.concurrency ?? 1), prepareOne);
+  await pool(textRaws, Math.max(1, opts.concurrency ?? 1), prepareOne);
 
   return { stats, wanted, failed };
 }

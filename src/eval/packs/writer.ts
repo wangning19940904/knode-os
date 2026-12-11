@@ -40,6 +40,26 @@ export class PackWriter {
     this.chars += text.length;
   }
 
+  /** Add a binary asset (PNG/JPG/WEBP/PDF/audio/video) into corpus/ without UTF-8 encoding. */
+  addAsset(doc: CorpusDoc, bytes: Uint8Array): void {
+    const file = path.join(this.dir, 'corpus', doc.path);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, bytes);
+    this.docs.push(doc);
+    this.docPaths.add(doc.path);
+    this.chars += bytes.byteLength;
+  }
+
+  /** Copy an existing binary asset file on disk into corpus/ (avoids buffering large PDFs). */
+  addAssetFile(doc: CorpusDoc, sourcePath: string): void {
+    const file = path.join(this.dir, 'corpus', doc.path);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.copyFileSync(sourcePath, file);
+    this.docs.push(doc);
+    this.docPaths.add(doc.path);
+    this.chars += fs.statSync(file).size;
+  }
+
   hasDoc(p: string): boolean {
     return this.docPaths.has(p);
   }

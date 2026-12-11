@@ -21,7 +21,7 @@ import { currentRemote } from '../placement.js';
 import { listFiles } from '../pack.js';
 import { citationsIn } from '../prompts.js';
 import type { Citation, KnowledgeUnit, PageCitation, Task } from '../types.js';
-import { AGENT_BRIEF, agentMaxSteps, armBrief } from './agents.js';
+import { AGENT_BRIEF, agentMaxSteps, armBrief, hasVisualAssets } from './agents.js';
 import { catalogGuide } from '../../mcp/catalog-guide.js';
 import { questionKindGuide } from '../../mcp/question-kinds.js';
 import { buildPreflightMap, formatPreflightMap } from '../../pack/preflight.js';
@@ -262,6 +262,7 @@ function toolHost(s: KnodeState, tools: string[], env: Pick<SystemEnv, 'shim'>):
     return {
       ...base,
       llm: shimClient(env, { system: tag.system, stage: 'mcp-ask', task: tag.task }),
+      vision: shimClient(env, { system: tag.system, stage: 'mcp-vision', task: tag.task }),
       ...(env.shim.embedder ? { embedder: taggedEmbedder(env, { system: tag.system, stage: 'mcp-embed', task: tag.task }) } : {}),
     };
   }, tools);
@@ -1042,6 +1043,9 @@ function wikiAndSourcesArm(id: string, label: string, has: string): SystemUnderT
  */
 export const KNODE_FULL_TOOLS = ['knode_search', 'knode_graph_search', 'knode_claims', 'knode_query', 'knode_resolve', 'knode_survey', 'knode_table'];
 export const KNODE_DELEGATE_TOOLS = [...KNODE_FULL_TOOLS, 'knode_ask'];
+export const KNODE_VISUAL_EXTRA_TOOLS = ['knode_read', 'knode_inspect_image'] as const;
+const MULTIMODAL_HAS_NOTE = 'This collection also includes visual/PDF files under raw/docs/: you additionally have `knode_read` (reads the compiled Markdown transcription/sidecar of any PDF or image under raw/docs/ with section/outline/offset slicing) and `knode_inspect_image(path, question, page?, pages?)` (re-inspects an original image or 1–3 PDF pages directly with Vision).';
+const MULTIMODAL_GUIDE_NOTE = 'Multimodal verification: first locate candidate images or PDF pages through the Preflight map, wiki/, `knode_search`, `knode_table`, `knode_claims`, and `knode_read` (on converted PDF/image Markdown); when a question depends on fine-grained chart values, diagram arrow directions/conditions, handwritten notes, or layout details, verify the exact candidate file or page(s) directly with `knode_inspect_image`.';
 
 /** Arm D's sentence of the shared brief: arm C's folder, and knode's retrieval tools beside it. */
 /** Arm C's sentence: the knode wiki and the sources beside it, where its pages' links point. */
@@ -1099,7 +1103,11 @@ export function agentKnodeFull(variant?: ArmDVariant): SystemUnderTest {
     ...(variant?.group ? { group: variant.group } : {}),
     async answer(task, prompt, env) {
       const s = stateFor(env);
-      const host = await toolHost(s, enabledTools, env);
+      const visualCorpus = hasVisualAssets(env.staged.docs);
+      const sessionTools = visualCorpus
+        ? [...new Set([...enabledTools, ...KNODE_VISUAL_EXTRA_TOOLS])]
+        : enabledTools;
+      const host = await toolHost(s, sessionTools, env);
       await env.quota.wait();
       let preflightBlock = '';
       if (preflight) {
@@ -1113,8 +1121,13 @@ export function agentKnodeFull(variant?: ArmDVariant): SystemUnderTest {
       // arm C's folder: the pages and the sources where their links point
       const copy = wikiWithSources(path.join(s.ws, 'wiki'), env.staged.dir, 'wiki', 'raw/docs');
       try {
+        const sessionHas = [
+          variant?.has ? `${baseHas} ${variant.has}` : baseHas,
+          ...(visualCorpus ? [MULTIMODAL_HAS_NOTE] : []),
+        ].join(' ');
+        const sessionGuide = visualCorpus ? `${guide}\n\n${MULTIMODAL_GUIDE_NOTE}` : guide;
         const fullPrompt = [
-          armBrief(variant?.has ? `${baseHas} ${variant.has}` : baseHas, guide),
+          armBrief(sessionHas, sessionGuide),
           ...(preflightBlock ? [preflightBlock] : []),
           prompt,
         ].join('\n\n');
@@ -1125,7 +1138,7 @@ export function agentKnodeFull(variant?: ArmDVariant): SystemUnderTest {
           effort: env.models.answerEffort,
           maxSteps: agentMaxSteps(),
           prompt: fullPrompt,
-          mcp: { name: 'knode', url: taggedMcpUrl(host.url, id, task.id), token: host.secret, enabledTools },
+          mcp: { name: 'knode', url: taggedMcpUrl(host.url, id, task.id), token: host.secret, enabledTools: sessionTools },
         });
         recordAgent(env.meter, { system: id, stage: 'agent', task: task.id }, env.models.model, r);
         if (variant?.after && !r.error) await variant.after(await open(s), task, { text: r.text }, env);

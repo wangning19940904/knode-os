@@ -9,6 +9,15 @@ import {
 } from './types.js';
 import { evalTempDir } from './tmp.js';
 
+const BINARY_ASSET_EXTENSIONS = new Set([
+  '.pdf', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.tif', '.tiff',
+  '.avif', '.heic', '.heif', '.mp3', '.wav', '.m4a', '.ogg', '.mp4', '.mov', '.mkv',
+]);
+
+export function isBinaryAssetPath(docPath: string): boolean {
+  return BINARY_ASSET_EXTENSIONS.has(path.extname(docPath).toLowerCase());
+}
+
 /**
  * Benchmark packs on disk (docs/design/23 §1).
  *
@@ -180,7 +189,13 @@ export function validatePack(pack: LoadedPack): PackIssues {
         }
         continue;
       }
-      if (e.quote && !text(e.doc).includes(foldSpace(e.quote))) errors.push(`task ${t.id}: quote not found in ${e.doc}: "${e.quote.slice(0, 60)}"`);
+      if (e.quote) {
+        if (isBinaryAssetPath(e.doc)) {
+          warnings.push(`task ${t.id}: quote skipped for binary asset ${e.doc}`);
+        } else if (!text(e.doc).includes(foldSpace(e.quote))) {
+          errors.push(`task ${t.id}: quote not found in ${e.doc}: "${e.quote.slice(0, 60)}"`);
+        }
+      }
     }
     if ((t.scoring === 'judge' || t.scoring === 'exact' || t.scoring === 'value') && !t.answer && !t.answers?.length) errors.push(`task ${t.id}: ${t.scoring} scoring needs an answer`);
     if (t.scoring === 'count' && !/^\d+(\.\d+)?$/.test((t.answer ?? '').trim())) errors.push(`task ${t.id}: count scoring needs a number as the answer`);

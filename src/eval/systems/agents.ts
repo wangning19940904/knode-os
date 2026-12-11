@@ -1,8 +1,13 @@
 import path from 'node:path';
+import { z } from 'zod';
+import { isImageFile } from '../../ingest/converters/image.js';
+import { isPdfFile } from '../../ingest/converters/pdf.js';
+import { inspectVisualAsset } from '../../ingest/visual-inspect.js';
 import { readOnlyDir, runAgent } from '../agent.js';
 import type { StagedCorpus } from '../pack.js';
+import { startServedTools } from '../toolhost.js';
 import type { CorpusDoc } from '../types.js';
-import { recordAgent, SystemEnv, SystemUnderTest } from './types.js';
+import { recordAgent, shimClient, SystemEnv, SystemUnderTest } from './types.js';
 
 /**
  * The grep baseline (docs/design/23 §3): a Codex agent in a copy of the
@@ -93,6 +98,14 @@ export function catalogFile(docs: readonly Pick<CorpusDoc, 'path'>[]): string {
 /** `agent-grep-catalog`'s sentence: arm A's, and one more saying what the catalog is. */
 export const GREP_CATALOG_HAS = (file = 'CATALOG.md') => `${GREP_HAS} ${file} lists every document, one per line, with its path, title and date (taken from the collection's metadata).`;
 
+export const GREP_VISION_TOOL = 'inspect_image';
+
+export const GREP_VISION_HAS = `${GREP_HAS} You also have one tool, \`${GREP_VISION_TOOL}\` (on the MCP server vision): ${GREP_VISION_TOOL}(path, question, page?, pages?) runs a vision model on an image file (.png/.jpg/.webp/etc.) or 1–3 pages of a PDF (.pdf) in the current directory to answer a focused visual question. Each ${GREP_VISION_TOOL} call counts against the budget as a command does.`;
+
+export function hasVisualAssets(docs: readonly Pick<CorpusDoc, 'path'>[]): boolean {
+  return docs.some((d) => isImageFile(d.path) || isPdfFile(d.path));
+}
+
 export function agentGrep(): SystemUnderTest {
   return grepArm('agent-grep', 'Codex agent with grep over the sources', false);
 }
@@ -106,6 +119,95 @@ export function agentGrepCatalog(): SystemUnderTest {
   return {
     ...grepArm('agent-grep-catalog', 'Codex agent with grep over the sources and a catalog of them', true),
     applicable: (_pack, staged) => !staged || stagedRepository(staged) === null,
+  };
+}
+
+function safeUnderRoot(rootDir: string, relPath: string): { absPath: string; rel: string } {
+  const cleaned = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const resolvedRoot = path.resolve(rootDir);
+  const absPath = path.resolve(resolvedRoot, cleaned);
+  if (absPath !== resolvedRoot && !absPath.startsWith(`${resolvedRoot}${path.sep}`)) {
+    throw new Error(`path escapes corpus directory: ${relPath}`);
+  }
+  return { absPath, rel: path.relative(resolvedRoot, absPath).replace(/\\/g, '/') };
+}
+
+/**
+ * Fair multimodal baseline: Arm A (`rg/grep/sed/cat` over raw sources) plus
+ * an on-demand `inspect_image(path, question, page?, pages?)` MCP tool metered
+ * through the run's shim. Compares on-demand visual lookup against knode's
+ * pre-compiled multimodal knowledge base + graph + sidecars + `knode_inspect_image`.
+ */
+export function agentGrepVision(): SystemUnderTest {
+  return {
+    id: 'agent-grep-vision',
+    label: 'Codex agent with grep over the sources and on-demand vision inspection',
+    group: 'agent-grep',
+    kind: 'agent',
+    answers: true,
+    async answer(task, prompt, env: SystemEnv) {
+      await env.quota.wait();
+      const copy = readOnlyDir(env.staged.dir, 'corpus');
+      const inspected = new Set<string>();
+      const vision = shimClient(env, { system: 'agent-grep-vision', stage: 'vision', task: task.id });
+      const host = await startServedTools(
+        {
+          name: 'vision',
+          version: '0.1.0',
+          instructions: `Use ${GREP_VISION_TOOL} to inspect image files (.png/.jpg/.webp) or specific page(s) of PDF files (.pdf) in the current directory.`,
+        },
+        [GREP_VISION_TOOL],
+        (server) => {
+          server.registerTool(
+            GREP_VISION_TOOL,
+            {
+              title: 'Inspect an image or PDF page visually',
+              description: 'Run targeted vision analysis on an image file or 1–3 specific pages of a PDF in the current corpus directory.',
+              inputSchema: {
+                path: z.string().describe('Relative path to an image or PDF file in the current directory'),
+                question: z.string().min(1).describe('Focused question about what to read or verify in the image/page'),
+                page: z.number().int().min(1).optional().describe('1-based page number for PDF files (default 1)'),
+                pages: z.array(z.number().int().min(1)).min(1).max(3).optional().describe('Up to 3 1-based page numbers for PDF files'),
+              },
+            },
+            async ({ path: relPath, question, page, pages }) => {
+              const { absPath, rel } = safeUnderRoot(copy.dir, relPath);
+              inspected.add(rel);
+              const pageList = pages?.length ? pages : page !== undefined ? [page] : undefined;
+              const result = await inspectVisualAsset({ absPath, rel, question, pages: pageList, vision });
+              return { content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }] };
+            },
+          );
+        },
+      );
+      try {
+        const r = await runAgent({
+          cwd: copy.dir,
+          sandbox: 'read-only',
+          model: env.models.model,
+          effort: env.models.answerEffort,
+          maxSteps: agentMaxSteps(),
+          prompt: `${armBrief(GREP_VISION_HAS)}\n\n${prompt}`,
+          mcp: { name: 'vision', url: host.url, token: host.secret, enabledTools: [GREP_VISION_TOOL] },
+        });
+        recordAgent(env.meter, { system: 'agent-grep-vision', stage: 'agent', task: task.id }, env.models.model, r);
+        const retrieved = [...new Set([...r.filesTouched, ...inspected])];
+        return {
+          text: r.text,
+          retrieved,
+          toolCalls: r.toolCalls,
+          commands: r.commands,
+          outputs: r.outputs,
+          capped: r.capped,
+          closing: r.closing,
+          leaked: r.leaked,
+          error: r.error,
+        };
+      } finally {
+        await host.close().catch(() => {});
+        copy.cleanup();
+      }
+    },
   };
 }
 

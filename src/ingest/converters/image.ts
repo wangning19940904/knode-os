@@ -85,6 +85,85 @@ async function uprightSize(sourcePath: string): Promise<{ width: number; height:
   return { width: (swap ? meta.height : meta.width) ?? 0, height: (swap ? meta.width : meta.height) ?? 0 };
 }
 
+export interface ImageExifMeta {
+  date?: string;
+  capturedAt?: string;
+  camera?: string;
+}
+
+/** Parse EXIF ASCII date (`YYYY:MM:DD HH:MM:SS`) into ISO date and timestamp. */
+function parseExifDate(raw: string): { date: string; capturedAt: string } | null {
+  const match = /^(\d{4}):(\d{2}):(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?/.exec(raw.trim());
+  if (!match) return null;
+  const [, year, month, day, hour, minute, second] = match;
+  const date = `${year}-${month}-${day}`;
+  const capturedAt = hour ? `${date}T${hour}:${minute}:${second ?? '00'}` : date;
+  return { date, capturedAt };
+}
+
+/**
+ * Lightweight, dependency-free EXIF reader over the raw EXIF buffer returned by
+ * `sharp().metadata().exif`: reads IFD0 Make/Model/DateTime and ExifIFD
+ * DateTimeOriginal/CreateDate so photos get accurate capture dates in frontmatter.
+ */
+export function parseExifBuffer(buf: Buffer | undefined): ImageExifMeta {
+  if (!buf || buf.length < 14) return {};
+  const start = buf.subarray(0, 6).toString('ascii') === 'Exif\0\0' ? 6 : 0;
+  if (start + 8 > buf.length) return {};
+  const byteOrder = buf.subarray(start, start + 2).toString('ascii');
+  if (byteOrder !== 'II' && byteOrder !== 'MM') return {};
+  const little = byteOrder === 'II';
+  const readU16 = (off: number) => (off + 2 <= buf.length ? (little ? buf.readUInt16LE(off) : buf.readUInt16BE(off)) : 0);
+  const readU32 = (off: number) => (off + 4 <= buf.length ? (little ? buf.readUInt32LE(off) : buf.readUInt32BE(off)) : 0);
+  if (readU16(start + 2) !== 42) return {};
+  const ifd0Offset = readU32(start + 4);
+
+  const readAsciiTag = (ifdRel: number): Map<number, string> & { exifIfd?: number } => {
+    const tags = new Map<number, string>() as Map<number, string> & { exifIfd?: number };
+    const base = start + ifdRel;
+    if (base + 2 > buf.length) return tags;
+    const count = Math.min(256, readU16(base));
+    for (let idx = 0; idx < count; idx++) {
+      const entry = base + 2 + idx * 12;
+      if (entry + 12 > buf.length) break;
+      const tag = readU16(entry);
+      const type = readU16(entry + 2);
+      const num = readU32(entry + 4);
+      if (tag === 0x8769) {
+        tags.exifIfd = readU32(entry + 8);
+        continue;
+      }
+      if (type !== 2 || num === 0 || num > 256) continue;
+      const valueOffset = num <= 4 ? entry + 8 : start + readU32(entry + 8);
+      if (valueOffset < 0 || valueOffset + num > buf.length) continue;
+      const str = buf.subarray(valueOffset, valueOffset + num).toString('utf8').replace(/\0+$/, '').trim();
+      if (str) tags.set(tag, str);
+    }
+    return tags;
+  };
+
+  const ifd0 = readAsciiTag(ifd0Offset);
+  const exifIfd = ifd0.exifIfd ? readAsciiTag(ifd0.exifIfd) : new Map<number, string>();
+  const rawDate = exifIfd.get(0x9003) ?? exifIfd.get(0x9004) ?? ifd0.get(0x0132);
+  const parsedDate = rawDate ? parseExifDate(rawDate) : null;
+  const make = ifd0.get(0x010f);
+  const model = ifd0.get(0x0110);
+  const camera = model ? (make && !model.toLowerCase().startsWith(make.toLowerCase()) ? `${make} ${model}` : model) : make;
+  return {
+    ...(parsedDate ? { date: parsedDate.date, capturedAt: parsedDate.capturedAt } : {}),
+    ...(camera ? { camera } : {}),
+  };
+}
+
+async function readImageExif(sourcePath: string): Promise<ImageExifMeta> {
+  try {
+    const meta = await sharp(sourcePath, { pages: 1 }).metadata();
+    return parseExifBuffer(meta.exif);
+  } catch {
+    return {};
+  }
+}
+
 /** Read a tall image band by band, a few bands a call, and join what the model read, top to bottom. */
 async function transcribeTall(input: ConverterInput, vision: NonNullable<ConverterInput['vision']>, tempDir: string, size: { width: number; height: number }): Promise<{ body: string; parts: number }> {
   const { absPath: sourcePath, rel: rawRel } = input;
@@ -126,7 +205,7 @@ async function transcribeTall(input: ConverterInput, vision: NonNullable<Convert
       `These are parts ${first}${last > first ? `–${last}` : ''}, in order. Transcribe only what they show, as one continuous text:`,
       'a line cut at the edge of a part is finished in the next, so write it once. Describe each chart or drawing where it appears.',
     ].join(' ');
-    bodies.push(await transcribeImage(vision, group, context));
+    bodies.push(await transcribeImage(vision, group, context, { hostContext: input.hostContext }));
   }
   return { body: bodies.join('\n\n'), parts: tiles.length };
 }
@@ -137,29 +216,34 @@ export async function convertImage(input: ConverterInput): Promise<ConversionRes
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'knode-image-'));
   const normalized = path.join(tempDir, 'image.png');
   try {
-    const size = await uprightSize(sourcePath);
+    const [size, exif] = await Promise.all([uprightSize(sourcePath), readImageExif(sourcePath)]);
+    const exifExtra: Record<string, string | undefined> = {
+      ...(exif.date ? { date: exif.date } : {}),
+      ...(exif.capturedAt ? { captured_at: exif.capturedAt } : {}),
+      ...(exif.camera ? { camera: exif.camera } : {}),
+    };
     if (readInBands(size, input.maxImageDimension)) {
       const tall = await transcribeTall(input, vision, tempDir, size);
       return {
-        markdown: withProvenance(rawRel, 'image-vision', vision.label, tall.body, { read_in_parts: String(tall.parts) }),
+        markdown: withProvenance(rawRel, 'image-vision', vision.label, tall.body, { ...exifExtra, read_in_parts: String(tall.parts) }),
         kind: 'image-vision',
         model: vision.label,
         warnings: [],
       };
     }
     await normalizeImage(sourcePath, normalized, input.maxImageDimension);
-    const body = await transcribeImage(vision, normalized, `Source image: ${path.basename(rawRel)}`, { mindMaps: true });
+    const body = await transcribeImage(vision, normalized, `Source image: ${path.basename(rawRel)}`, { mindMaps: true, hostContext: input.hostContext });
     const mindMap = mindMapTranscription(body);
     if (mindMap.outline) {
       return {
-        markdown: withProvenance(rawRel, 'image-mindmap', vision.label, mindMap.outline, { type: MINDMAP_TYPE }),
+        markdown: withProvenance(rawRel, 'image-mindmap', vision.label, mindMap.outline, { ...exifExtra, type: MINDMAP_TYPE }),
         kind: 'image-mindmap',
         model: vision.label,
         warnings: [],
       };
     }
     return {
-      markdown: withProvenance(rawRel, 'image-vision', vision.label, mindMap.body),
+      markdown: withProvenance(rawRel, 'image-vision', vision.label, mindMap.body, exifExtra),
       kind: 'image-vision',
       model: vision.label,
       warnings: mindMap.warning ? [mindMap.warning] : [],
@@ -197,8 +281,8 @@ export const imageConverter: DocumentConverterPlugin = {
   id: 'image',
   label: 'Images · vision model transcription',
   extensions: [...IMAGE_EXTENSIONS],
-  // 2: mind maps come back as outlines (docs/design/19)
-  version: 2,
+  // 3: structured diagram/table/chat/photo transcription, EXIF metadata, host document context
+  version: 3,
   usesVision: true,
   // a long screenshot read in bands has a key of its own: one squeezed whole before bands existed is read again
   variant: async ({ absPath, maxImageDimension }) => (readInBands(await uprightSize(absPath), maxImageDimension) ? 'bands' : null),

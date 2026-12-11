@@ -39,25 +39,59 @@ const MINDMAP_INSTRUCTIONS = [
   'a chain of single nodes joined by lines (A — B — C) nests, each under the one before. Write nothing else.',
 ].join(' ');
 
+const STRUCTURED_VISUAL_INSTRUCTIONS = [
+  'Format by visual type so downstream indexing extracts exact edges and tables:',
+  '(1) Flowcharts, architecture/system diagrams, state machines, sequence or process diagrams (non-tree directed graphs): emit a ```mermaid``` block reproducing all nodes and directed arrows, followed by a `### Nodes & Directed Edges` Markdown table with columns `| Source | Condition / Label | Target | Notes |` capturing every node, arrow direction, branch condition, role, and numeric threshold verbatim.',
+  '(2) Forms, medical/lab checkup reports, invoices, receipts, financial/KPI tables, and data charts (bar/line/pie/scatter): emit a clean Markdown table with columns covering every metric/item/category, exact numeric value, unit, reference range, status/flag (e.g. high/low/abnormal), and date/period; transcribe any handwritten notes, footnotes, or doctor/reviewer remarks below the table.',
+  '(3) Chat/messaging screenshots: preserve every visible message in chronological order as `- **Sender** (timestamp): exact text`, plus the group/channel header and date.',
+  '(4) Photos or scenes: transcribe all visible signage/labels verbatim and list key visible entities, dates/times, and spatial relationships.',
+].join(' ');
+
+const PDF_VISUAL_SUPPLEMENT_INSTRUCTIONS = [
+  'You are supplementing an already-extracted plain-text layer for a single PDF page.',
+  'Focus strictly on visual elements that plain text extraction misses or scrambles: charts and plots (extract titles, axis labels, legends, and every legible data point into a Markdown table),',
+  'flowcharts/diagrams/maps/architecture figures (emit a ```mermaid``` block plus a `### Nodes & Directed Edges` table `| Source | Condition / Label | Target | Notes |`),',
+  'embedded photos/screenshots (transcribe visible text, timestamps, and key details), and visually structured tables whose columns/values would be misaligned in plain text.',
+  'Do NOT repeat ordinary body prose paragraphs that are already plain text.',
+  'If the page contains only plain text and decorative elements (logos, page borders, watermarks, background shading) with no substantive visual data, reply with exactly: NONE',
+  'Do not invent missing numbers or labels. Return Markdown only.',
+].join(' ');
+
+export interface TranscribeImageOptions {
+  mindMaps?: boolean;
+  hostContext?: string;
+  mode?: 'full' | 'pdf-visual-supplement';
+}
+
 /**
  * Ask the Convert stage's vision model for the Markdown of one image — or of
  * consecutive parts of one, top to bottom, read in a single call.
  * `mindMaps`: a picture of a hierarchy comes back as a marked outline instead of a description.
  */
-export async function transcribeImage(vision: VisionModel, imagePath: string | string[], context: string, opts: { mindMaps?: boolean } = {}): Promise<string> {
+export async function transcribeImage(vision: VisionModel, imagePath: string | string[], context: string, opts: TranscribeImageOptions = {}): Promise<string> {
   const paths = Array.isArray(imagePath) ? imagePath : [imagePath];
+  const isPdfSupplement = opts.mode === 'pdf-visual-supplement';
+  const systemPrompt = isPdfSupplement
+    ? PDF_VISUAL_SUPPLEMENT_INSTRUCTIONS
+    : [
+        'Convert images into faithful, standalone Markdown for a searchable knowledge base.',
+        'Preserve every legible word in its original language. Recreate headings, lists and tables with Markdown.',
+        STRUCTURED_VISUAL_INSTRUCTIONS,
+        'Do not invent missing facts. Do not discuss the conversion process. Return Markdown only.',
+        ...(opts.mindMaps ? [MINDMAP_INSTRUCTIONS] : []),
+      ].join(' ');
+  const hostSection = opts.hostContext?.trim()
+    ? `\n\nHost document context (use to resolve acronyms, entities, and dates — do not copy prose that is not in the image):\n${opts.hostContext.trim()}`
+    : '';
+  const taskInstruction = isPdfSupplement
+    ? 'Extract only the substantive visual elements (charts, figures, diagrams, embedded images, visual tables) from this PDF page as structured Markdown, or reply NONE if none exist.'
+    : `Transcribe and describe ${paths.length > 1 ? 'these images, in order, as one Markdown text' : 'this image as Markdown'}.`;
   const response = await vision.complete([
     {
       role: 'system',
-      content: [
-        'Convert images into faithful, standalone Markdown for a searchable knowledge base.',
-        'Preserve every legible word in its original language. Recreate headings, lists and tables with Markdown.',
-        'Describe charts, diagrams, screenshots and spatial relationships needed to understand the content.',
-        'Do not invent missing facts. Do not discuss the conversion process. Return Markdown only.',
-        ...(opts.mindMaps ? [MINDMAP_INSTRUCTIONS] : []),
-      ].join(' '),
+      content: systemPrompt,
     },
-    { role: 'user', content: `${context}\n\nTranscribe and describe ${paths.length > 1 ? 'these images, in order, as one Markdown text' : 'this image as Markdown'}.` },
+    { role: 'user', content: `${context}${hostSection}\n\n${taskInstruction}` },
     // an outline of a few hundred nodes runs past what a page of prose needs
   ], { images: paths.map((p) => ({ path: p, mimeType: 'image/png' })), maxTokens: opts.mindMaps || paths.length > 1 ? 16_000 : 8_000 });
   const markdown = stripOuterFence(response).trim();
