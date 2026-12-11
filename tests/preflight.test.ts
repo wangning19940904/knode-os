@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { buildPreflightMap, extractExplicitSubjectCodes, formatPreflightMap, type PreflightMap } from '../src/pack/preflight.js';
+import { buildPreflightMap, extractExplicitSubjectCodes, formatPreflightMap, isGlobalOrAggregationQuestion, type PreflightMap } from '../src/pack/preflight.js';
 import { createContext } from '../src/context.js';
 import { sync } from '../src/ingest/sync.js';
 import { toVectorLiteral } from '../src/store/db.js';
@@ -460,6 +460,40 @@ describe('eval MCP URL tagging and system registration', () => {
       third.cleanup();
     } finally {
       fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('detects descriptive global synthesis prompts and ranks communities by member excerpt', async () => {
+    expect(isGlobalOrAggregationQuestion('Describe the various start and end dates of World War II.')).toBe(true);
+    expect(isGlobalOrAggregationQuestion('Characterize the systems of genocide and forced labor during World War II.')).toBe(true);
+    expect(isGlobalOrAggregationQuestion('What key events in 1941 culminated in the Pacific War?')).toBe(true);
+    expect(isGlobalOrAggregationQuestion('When was Alan Turing born?')).toBe(false);
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'knode-preflight-comm-'));
+    try {
+      fs.mkdirSync(path.join(dir, 'raw', 'docs'), { recursive: true });
+      fs.mkdirSync(path.join(dir, 'wiki', 'communities'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'raw', 'docs', 'ww2.md'), 'Forced labor and concentration camps during World War II.');
+      fs.writeFileSync(
+        path.join(dir, 'wiki', 'communities', 'general-governorship.md'),
+        '---\ntitle: "General Governorship Cluster"\n---\n# General Governorship Cluster\nMember Entities: Poles, Jews, Holocaust, forced labor, concentration camps.\n',
+      );
+      fs.writeFileSync(
+        path.join(dir, 'wiki', 'communities', 'tsr.md'),
+        '---\ntitle: "TSR Cluster"\n---\n# TSR Cluster\nMember Entities: Typhoon forecasts, Northwest Pacific.\n',
+      );
+      const ctx = await createContext(dir);
+      try {
+        await sync(ctx, { datasources: false });
+        const map = await buildPreflightMap(ctx, 'Characterize the systems of genocide, concentration camps, and forced labor during World War II.');
+        expect(map.communities?.some((comm) => comm.path === 'wiki/communities/general-governorship.md')).toBe(true);
+        expect(map.communities?.some((comm) => comm.path === 'wiki/communities/tsr.md')).toBe(false);
+      } finally {
+        await ctx.datasources.closeAll();
+        await ctx.store.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });
