@@ -53,9 +53,13 @@ async function buildMusique(dir: string, ctx: RecipeContext) {
   const minHops = Number(ctx.options.minHops ?? 2);
   const limit = ctx.limit ?? Infinity;
   const seed = ctx.seed ?? 0;
+  const baseId = minHops >= 3 ? 'public-musique-deep' : 'public-musique';
+  const defaultWant = minHops >= 3 ? 30 : 25;
+  const packId = typeof ctx.options.id === 'string' && ctx.options.id.trim()
+    ? ctx.options.id.trim()
+    : (want > defaultWant ? `${baseId}-${want}` : baseId);
   const writer = new PackWriter(dir, {
-    // only 3–4-hop questions: a pack of its own, beside the pilot's
-    id: minHops >= 3 ? 'public-musique-deep' : 'public-musique',
+    id: packId,
     version: 1,
     title: 'MuSiQue multi-hop questions over Wikipedia paragraphs',
     domain: 'public',
