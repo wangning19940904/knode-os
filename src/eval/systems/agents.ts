@@ -233,6 +233,7 @@ function grepArm(id: 'agent-grep' | 'agent-grep-catalog', label: string, catalog
           model: env.models.model,
           effort: env.models.answerEffort,
           maxSteps: agentMaxSteps(),
+          disableViewImage: true,
           prompt: `${armBrief(has)}\n\n${prompt}`,
         });
         recordAgent(env.meter, { system: id, stage: 'agent', task: task.id }, env.models.model, r);

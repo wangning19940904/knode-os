@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
+import { agentArgs, closingArgs } from '../src/eval/agent.js';
 import { Meter } from '../src/eval/meter.js';
 import { isBinaryAssetPath, loadPack, validatePack } from '../src/eval/pack.js';
 import { recipe } from '../src/eval/packs/index.js';
@@ -16,9 +17,12 @@ import {
 } from '../src/eval/packs/mmlongbench-doc.js';
 import '../src/eval/packs/recipes.js';
 import { PackWriter } from '../src/eval/packs/writer.js';
+import { taskPrompt } from '../src/eval/prompts.js';
 import { type ChatBackend, type ChatRequest, extractContentImages, startShim } from '../src/eval/shim.js';
 import { hasVisualAssets } from '../src/eval/systems/agents.js';
 import { DIAGNOSTIC_SYSTEMS, SYSTEM_TRACKS, SYSTEMS } from '../src/eval/systems/index.js';
+import { inspectVisualAsset } from '../src/ingest/visual-inspect.js';
+import { CODEX_SERVICES_OFF } from '../src/llm/cli.js';
 import { textPdf } from './helpers/pdf.js';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'knode-eval-mm-'));
@@ -256,5 +260,51 @@ describe('hard-mm-kb benchmark pack recipe', () => {
       'opaque-visual': 6,
       'cross-modal-abstain': 6,
     });
+  });
+});
+
+describe('multimodal & eval isolation hardening', () => {
+  it('disables host skill discovery in CODEX_SERVICES_OFF', () => {
+    expect(CODEX_SERVICES_OFF).toContain('features.skip_host_skill_discovery=true');
+    expect(CODEX_SERVICES_OFF).toContain('suppress_unstable_features_warning=true');
+  });
+
+  it('emits features.view_image=false in agentArgs and closingArgs only when disableViewImage is true', () => {
+    const base = { cwd: tmp, sandbox: 'read-only' as const, prompt: 'test', model: 'gpt-6.2-sol' };
+    expect(agentArgs(base, '/tmp/out.txt')).not.toContain('features.view_image=false');
+    expect(closingArgs(base, 'thread-1', '/tmp/out.txt')).not.toContain('features.view_image=false');
+
+    const noVision = { ...base, disableViewImage: true };
+    expect(agentArgs(noVision, '/tmp/out.txt')).toContain('features.view_image=false');
+    expect(closingArgs(noVision, 'thread-1', '/tmp/out.txt')).toContain('features.view_image=false');
+  });
+
+  it('enforces premise-consistency abstention rules in shared prompt and visual inspection system prompt', async () => {
+    const rendered = taskPrompt({
+      id: 'abstain-1',
+      type: 'unanswerable',
+      question: 'What is the redacted value on page 3?',
+      answer: 'Not answerable',
+      evidence: [],
+    });
+    expect(rendered).toContain('never silently substitute');
+
+    const imgPath = path.join(tmp, 'inspect-check.png');
+    fs.writeFileSync(imgPath, PNG_A);
+    let seenSystem = '';
+    await inspectVisualAsset({
+      absPath: imgPath,
+      rel: 'inspect-check.png',
+      question: 'Is there a pie chart?',
+      vision: {
+        enabled: true,
+        label: 'stub-vision',
+        complete: async (messages) => {
+          seenSystem = messages.find((m) => m.role === 'system')?.content ?? '';
+          return 'PREMISE NOT MET: solid pixel only';
+        },
+      },
+    });
+    expect(seenSystem).toContain('PREMISE NOT MET:');
   });
 });

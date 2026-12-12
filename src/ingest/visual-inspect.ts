@@ -31,7 +31,7 @@ const VISUAL_INSPECT_SYSTEM = [
   'You are performing targeted visual verification on an original image or PDF page(s) for a knowledge base.',
   'Answer the focus question accurately and concisely from what is visibly shown in the image(s).',
   'Quote exact numbers, units, labels, axis ticks, arrow directions, branch conditions, timestamps, and footnotes verbatim.',
-  'If the requested item, branch, value, or detail is NOT shown in the image(s), state clearly that it is not shown — never guess or extrapolate.',
+  'If the requested item, object type (e.g. chart vs logo), metric/axis, branch, value, or page premise is NOT shown or is redacted in the image(s), start your response with "PREMISE NOT MET:" followed by what is actually visible — never guess, extrapolate, or treat a different item as matching the question.',
 ].join(' ');
 
 /**

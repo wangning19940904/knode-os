@@ -10,7 +10,7 @@ import { Citation, Task } from './types.js';
 
 const OUTPUT_RULES = `Rules:
 - Answer in the language of the question.
-- Use only what the knowledge available to you supports. If it does not contain the answer, say so plainly instead of guessing.
+- Use only what the knowledge available to you supports. If the asked entity, metric, chart/element, or page premise is absent, redacted, or unsupported, state plainly in "Final answer:" that it is not stated or cannot be determined — never silently substitute a related entity, benchmark, or graphic as the final answer.
 - Cite the source documents you relied on as [doc: <path>], using their paths.
 - End with one line: "Final answer: <the short answer>" (for an explanation or a list, one sentence that states it).`;
 

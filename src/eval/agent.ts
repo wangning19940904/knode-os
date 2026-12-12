@@ -114,6 +114,8 @@ export interface AgentRunOptions {
   effort?: LlmEffort;
   /** Command and tool events before the session is stopped (default 25). */
   maxSteps?: number;
+  /** Turn off Codex's built-in `view_image` tool (e.g. for pure-text baselines like `agent-grep`). */
+  disableViewImage?: boolean;
   /**
    * What a session that reaches `maxSteps` is resumed with for its answer
    * (default `CLOSING_TURN`); null: it is stopped with what it had, as a
@@ -180,7 +182,8 @@ export function agentArgs(opts: AgentRunOptions, outFile: string, catalog: strin
   const saved = closingOf(opts) !== null;
   const args = [
     'exec', '--ignore-user-config', ...(saved ? ['-c', 'memories.generate_memories=false'] : ['--ephemeral']), ...CODEX_SERVICES_OFF, ...catalogArgs(catalog),
-    '-c', 'web_search="disabled"', '--skip-git-repo-check', '--sandbox', opts.sandbox, '--cd', opts.cwd,
+    '-c', 'web_search="disabled"', ...(opts.disableViewImage ? ['-c', 'features.view_image=false'] : []),
+    '--skip-git-repo-check', '--sandbox', opts.sandbox, '--cd', opts.cwd,
     '--output-last-message', outFile, '--json',
   ];
   if (opts.model) args.push('--model', opts.model);
@@ -215,7 +218,8 @@ export function agentArgs(opts: AgentRunOptions, outFile: string, catalog: strin
 export function closingArgs(opts: AgentRunOptions, threadId: string, outFile: string, catalog: string | null = null): string[] {
   const args = [
     'exec', 'resume', '--ignore-user-config', '-c', 'memories.generate_memories=false', ...CODEX_SERVICES_OFF, ...catalogArgs(catalog),
-    '-c', 'web_search="disabled"', '-c', `sandbox_mode=${toml(opts.sandbox)}`, '--disable', 'shell_tool', '--skip-git-repo-check',
+    '-c', 'web_search="disabled"', ...(opts.disableViewImage ? ['-c', 'features.view_image=false'] : []),
+    '-c', `sandbox_mode=${toml(opts.sandbox)}`, '--disable', 'shell_tool', '--skip-git-repo-check',
     '--output-last-message', outFile, '--json',
   ];
   if (opts.model) args.push('--model', opts.model);
