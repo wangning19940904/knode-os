@@ -28,6 +28,31 @@ knode-os 结合了两个项目的核心思想:[llm_wiki](https://github.com/nash
 - **研究课题(study)**:给一个主题——比如"从 Anthropic 最新的招股书出发,看它的收入与成本结构、上下游、竞争对手、外界评价与前景"——选谁来研究(Codex、Claude Code、Cursor、内置 agent,或深度研究模型)、能看哪些来源(知识库、网络、你自己的 MCP 服务器 / API / 站点)。规划员先把它改写成一份可编辑的研究简报(更具体的问题、要写的页面、起始来源、要问你的澄清问题);开始后,收集员找资料并**存下来**:每一份被依赖的网页、PDF、数据文件都由 knode 自己抓取,原件放进 `raw/docs/research/<课题>/`,像其他文档一样被转换(HTML / PDF → Markdown)和索引。每个部分一页、外加一页总报告写进 `wiki/research/`,引用这些文件,图表是 ` ```chart ` 数据块,网页端和 macOS 应用都直接画出来(柱状、折线、面积、堆叠柱、横向柱,以及做比较用的:100% 堆叠的份额图、两个指标的散点图、桥图(waterfall)、各家代际的时间线)。**导出**把一个课题合成一个自包含的 HTML 文件——先总报告、后各页,带目录、编号的图表及其来源——任何浏览器都能看,打印成 PDF 也干净。见 [设计 15](docs/design/15-research-studies.md)。
 - **内容语言**：给工作区指定一个主语言（以及若干次要语言），`raw/docs` 下用其他语言写的文档会在后台被翻译成主语言——翻译的是 Markdown，原件不动：PDF、网页保留原文件——按段落分段交给 Translate 阶段的 agent（Codex、Claude Code、Cursor 或任一模型），链接、被引用的锚点和代码不交给模型、译完再核对放回。网页和 macOS app 都有阅读语言切换（原文或译文）；次要语言在读者请求时才翻译。摘要页用主语言写。界面语言仍是每位读者自己的设置。见 [设计 17](docs/design/17-content-languages.md)。
 
+## 评测结果
+
+基于 `knode-os eval` 统一评测协议（模型 `spacex-aiops/gpt-6.2-sol`，盲评裁判 `claude-sonnet-5-5` + 三裁判分歧仲裁，向量模型 `bge-m3` 1024 维，`--agent-budget 10`，PostgreSQL + pgvector）。完整数据、4-arm 阶梯归因与构建成本见 [docs/eval/2026-12-gpt62-text-and-multimodal.md](./docs/eval/2026-12-gpt62-text-and-multimodal.md) 与 [核心评测集说明](./docs/eval/core-benchmark-suite.md)。
+
+### 7-Pack 文本评测（`agent-knode-full` 7/7 全胜，5/7 统计显著）
+
+| 评测包 | 题数 | `agent-knode-full` | `agent-grep` | `agent-rag` | `wiki-sources` | Δ vs `grep` (p 值) | 均值延迟（knode / grep） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `hard-kb-v4` | 35 | **1.000** | 0.971 | 0.962 | 0.971 | +0.029 (0.600) | **28.0s** / 158.2s (**5.6×**) |
+| `real-mudabench` | 107 | **0.673** | 0.551 | — | — | **+0.121** (0.0025*) | 37.5s / 37.5s |
+| `memory-beam-1m-120` | 120 | **0.692** | 0.630 | — | — | **+0.062** (0.0040*) | 33.1s / 23.6s |
+| `real-wiki-hops-300` | 150 | **0.868** | 0.830 | — | — | **+0.038** (0.0095*) | 26.9s / 21.8s |
+| `real-wildgraphbench` | 97 | **0.697** | 0.634 | 0.656 | 0.634 | **+0.057** (0.0050*) | **23.1s** / 56.2s (**2.4×**) |
+| `public-musique-deep-200` | 200 | **0.647** | 0.573 | 0.580 | 0.583 | **+0.075** (0.0005*) | **20.5s** / 100.8s (**4.9×**) |
+| `real-graphrag-bench-200` | 200 | **0.865** | 0.839 | 0.844 | 0.840 | +0.025 (0.063) | **15.3s** / 63.3s (**4.1×**) |
+
+`*` 经 Holm 多重校正后统计显著；在 `public-musique-deep-200` 上同时显著领先 `agent-rag`（+0.068, p=0.001）与 `agent-knode-wiki-sources`（+0.065, p=0.001）。全部 7 个包均 0 报错、0 泄露、0 截断。
+
+### 多模态评测（PDF 图文融合 + EXIF + 宿主上下文 Sidecar + `knode_inspect_image`）
+
+| 评测包 | 题数 | `agent-knode-full` | `agent-grep-vision` | `agent-grep`（纯文本） | 核心亮点 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `hard-mm-kb` (v2) | 36 | **0.963** | 0.864 | 0.386 | 显著领先 `grep` **+0.576**（p=0.0005*），不透明视觉附件 **1.00** vs 0.50，单题 token 比 `grep-vision` 省 **34%**，829 次查询摊平构建成本 |
+| `real-mmlongbench-doc-100`（`unanswerable` v2） | 25 | **0.800** | **0.800** | 0.844 (n=16) | 拒答正确率较 v1 提升 **+0.32**（0.48 → 0.80），0 泄露且调用更少（4.8 vs 5.6 次）；首轮全量 100 题 `multi-hop` 领先（**0.73** vs 0.68/0.67） |
+
 ## 快速开始
 
 ```bash

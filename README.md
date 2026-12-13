@@ -36,6 +36,31 @@ knode-os combines two ideas — [llm_wiki](https://github.com/nashsu/llm_wiki)'s
 - **Books (EPUB)**: an `.epub` under `raw/docs` becomes one Markdown text, its chapters in reading order — titled and leveled by the book's own table of contents (EPUB 3 nav or EPUB 2 NCX), notes the text points at as footnotes, pictures by their path inside the book (shown from inside it, never copied out), title, authors, language, publisher, date and ISBN in the frontmatter. Only the chapters are read, so a 170 MB photo book costs what its text does (EPUBs up to 512 MB are taken); a download cut off before its zip directory is still read, a DRM-protected book is refused by name. The web viewer opens a book whole with a **Contents** jump list; the macOS app adds a Contents menu and opens the original in Books.
 - **Mind maps**: drop in a picture of a mind map — an industry chain, a trader's framework — and the vision model reads it back as an outline, not a description: the root as a heading, each branch a bullet under its parent, labels verbatim. Search pieces carry their branch's path (`华为 › 华为智驾 › 液冷超充`), names the graph knows join it as edges to the nearest named node above them (a company `belongs_to_sector` its theme, `produces` its product), and the web viewer draws the tree with folding, its picture beside it, and every known name a link into the graph. A misread label is fixed by editing a transcript kept next to the picture (`map.webp.md`), which is read instead of the model from then on. See [design 19](docs/design/19-mind-maps.md).
 
+## Benchmarks
+
+Evaluated under `knode-os eval` (`spacex-aiops/gpt-6.2-sol`, blind `claude-sonnet-5-5` judge with 3-judge tie-break panel, `bge-m3` 1024-d embeddings, `--agent-budget 10`, PostgreSQL + pgvector). Full methodology, 4-arm ladder attribution, and build cost breakdown: [docs/eval/2026-12-gpt62-text-and-multimodal.md](./docs/eval/2026-12-gpt62-text-and-multimodal.md) · [core benchmark suite](./docs/eval/core-benchmark-suite.md).
+
+### 7-Pack Text Suite (`agent-knode-full` sweeps 7/7, 5/7 statistically significant)
+
+| Benchmark | Tasks | `agent-knode-full` | `agent-grep` | `agent-rag` | `wiki-sources` | Δ vs `grep` (p) | Mean latency (knode / grep) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `hard-kb-v4` | 35 | **1.000** | 0.971 | 0.962 | 0.971 | +0.029 (0.600) | **28.0s** / 158.2s (**5.6×**) |
+| `real-mudabench` | 107 | **0.673** | 0.551 | — | — | **+0.121** (0.0025*) | 37.5s / 37.5s |
+| `memory-beam-1m-120` | 120 | **0.692** | 0.630 | — | — | **+0.062** (0.0040*) | 33.1s / 23.6s |
+| `real-wiki-hops-300` | 150 | **0.868** | 0.830 | — | — | **+0.038** (0.0095*) | 26.9s / 21.8s |
+| `real-wildgraphbench` | 97 | **0.697** | 0.634 | 0.656 | 0.634 | **+0.057** (0.0050*) | **23.1s** / 56.2s (**2.4×**) |
+| `public-musique-deep-200` | 200 | **0.647** | 0.573 | 0.580 | 0.583 | **+0.075** (0.0005*) | **20.5s** / 100.8s (**4.9×**) |
+| `real-graphrag-bench-200` | 200 | **0.865** | 0.839 | 0.844 | 0.840 | +0.025 (0.063) | **15.3s** / 63.3s (**4.1×**) |
+
+`*` Statistically significant after Holm correction. On `public-musique-deep-200`, `agent-knode-full` also significantly outperforms `agent-rag` (+0.068, p=0.001) and `agent-knode-wiki-sources` (+0.065, p=0.001). All 7 packs ran with 0 errors, 0 leaks, and 0 budget caps.
+
+### Multimodal Suite (mixed-PDF fusion + EXIF + host-context sidecars + `knode_inspect_image`)
+
+| Benchmark | Tasks | `agent-knode-full` | `agent-grep-vision` | `agent-grep` (text-only) | Highlights |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `hard-mm-kb` (v2) | 36 | **0.963** | 0.864 | 0.386 | **+0.576** vs `grep` (p=0.0005*), **1.00** on opaque images vs 0.50 `grep-vision`, **34% fewer tokens** than `grep-vision`, 829-query break-even |
+| `real-mmlongbench-doc-100` (`unanswerable` v2) | 25 | **0.800** | **0.800** | 0.844 (n=16) | **+0.32** jump over v1 (0.48 → 0.80), 0 leaks, fewer tool calls (4.8 vs 5.6); won `multi-hop` on full 100-task run (**0.73** vs 0.68/0.67) |
+
 ## Quickstart
 
 ```bash
