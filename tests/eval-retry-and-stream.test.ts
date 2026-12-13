@@ -65,6 +65,42 @@ describe('answer retry and streaming scoring', () => {
     expect(events).toContain('"event":"answer retry"');
   }, 60_000);
 
+  it('automatically retries an uncapped empty answer and keeps the non-empty retry', async () => {
+    const inner = new ScriptedBackend();
+    const seenPrompts = new Map<string, number>();
+    const emptyOnce: ChatBackend = {
+      label: 'empty-once-scripted',
+      async complete(req: ChatRequest): Promise<ChatResult> {
+        const key = req.messages.map((m) => m.content).join('\n');
+        const count = (seenPrompts.get(key) ?? 0) + 1;
+        seenPrompts.set(key, count);
+        if (count === 1) return { text: '   ', usage: null };
+        return inner.complete(req);
+      },
+    };
+    const runDir = path.join(tmp, 'run-empty-retry');
+    await runEval({
+      packs: [packDir],
+      systems: ['closed-book'],
+      runDir,
+      quota: false,
+      suites: ['usage'],
+      types: ['single-hop'],
+      limit: 1,
+      skipScoring: true,
+      answerRetries: 2,
+      answerRetryDelayMs: 0,
+      overrides: { chat: emptyOnce, judge: scriptedJudge(), embedder },
+    });
+    const store = new RunStore(runDir);
+    const answers = store.allAnswers();
+    expect(answers).toHaveLength(1);
+    expect(answers[0].error).toBeUndefined();
+    expect(answers[0].text.trim().length).toBeGreaterThan(0);
+    const events = fs.readFileSync(path.join(runDir, 'events.jsonl'), 'utf8');
+    expect(events).toContain('empty answer');
+  }, 60_000);
+
   it('runs independent groups in parallel and streams scoring when audit and decoys are off', async () => {
     const inner = new ScriptedBackend();
     const logLines: string[] = [];

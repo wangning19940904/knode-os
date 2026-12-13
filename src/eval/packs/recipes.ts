@@ -1,6 +1,7 @@
 import { registerCodeLocalizationRecipe } from './code-localization.js';
 import { registerFinanceRecipes } from './finance.js';
 import { registerHardKbRecipe } from './hard-kb.js';
+import { registerHardMmKbRecipe } from './hard-mm-kb.js';
 import { registerLawRecipes } from './law.js';
 import { registerLiteratureRecipes } from './literature.js';
 import { registerMedicineRecipes } from './medicine.js';
@@ -29,4 +30,5 @@ registerReportRecipes();
 registerRealDocRecipes();
 registerCodeLocalizationRecipe();
 registerHardKbRecipe();
+registerHardMmKbRecipe();
 registerMemoryRecipes();

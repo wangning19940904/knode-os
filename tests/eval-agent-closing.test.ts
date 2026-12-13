@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { CLOSING_TURN, runAgent } from '../src/eval/agent.js';
+import { CLOSING_TURN, EMPTY_ANSWER_TURN, runAgent } from '../src/eval/agent.js';
 import { agentResultOf } from '../src/eval/remote.js';
 import { unmeteredStop } from '../src/eval/score/usage.js';
 import { readCodexEvents } from '../src/llm/usage.js';
@@ -39,6 +39,7 @@ beforeAll(() => {
 afterAll(() => {
   delete process.env.FAKE_CODEX_LOG;
   delete process.env.FAKE_CLOSING_TOOL;
+  delete process.env.FAKE_EMPTY_CLOSING;
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -109,6 +110,34 @@ describe('a session run here that reaches its cap', () => {
     expect(r.text).toMatch(/Final answer: 高级数据工程师/);
     expect(r.usage).toMatchObject({ inputTokens: 1200, outputTokens: 60 });
     expect(calls().map((c) => c.args[0])).toEqual(['exec', 'delete']);
+  }, 30_000);
+
+  it('rescues an uncapped empty completion with an in-thread no-tool closing turn', async () => {
+    fs.rmSync(log, { force: true });
+    const r = await runAgent({ cwd, prompt: 'who is 林晓 EMPTY_MAIN', sandbox: 'read-only', command: cli, maxSteps: 5, timeoutMs: 20_000 });
+    expect(r.capped).toBe(false);
+    expect(r.closing).toBeUndefined();
+    expect(r.error).toBeUndefined();
+    expect(r.text).toContain(EMPTY_ANSWER_TURN.slice(0, 40));
+    expect(r.text).toContain('Final answer: 高级数据工程师');
+    const [, resumeCall, delCall] = calls();
+    expect(resumeCall.args.slice(0, 2)).toEqual(['exec', 'resume']);
+    expect(resumeCall.stdin).toBe(EMPTY_ANSWER_TURN);
+    expect(delCall.args[0]).toBe('delete');
+  }, 30_000);
+
+  it('surfaces an error when an uncapped session stays empty even after rescue', async () => {
+    fs.rmSync(log, { force: true });
+    process.env.FAKE_EMPTY_CLOSING = '1';
+    try {
+      const r = await runAgent({ cwd, prompt: 'who is 林晓 EMPTY_MAIN', sandbox: 'read-only', command: cli, maxSteps: 5, timeoutMs: 20_000 });
+      expect(r.capped).toBe(false);
+      expect(r.text).toBe('');
+      expect(r.error).toContain('empty answer');
+      expect(calls().map((c) => c.args[0])).toEqual(['exec', 'exec', 'delete']);
+    } finally {
+      delete process.env.FAKE_EMPTY_CLOSING;
+    }
   }, 30_000);
 });
 

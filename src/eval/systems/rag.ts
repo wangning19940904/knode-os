@@ -2,6 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import type { EmbeddingProvider } from '../../ingest/embeddings.js';
+import { isImageFile } from '../../ingest/converters/image.js';
+import { extractPdfPageText, isPdfFile } from '../../ingest/converters/pdf.js';
+import { isBinaryAssetPath } from '../pack.js';
 import { readOnlyDir, runAgent } from '../agent.js';
 import { Bm25, Chunk, chunkDocs, rrf, VectorIndex } from '../retrieval.js';
 import { startServedTools, ToolHost } from '../toolhost.js';
@@ -23,8 +26,38 @@ interface RagIndex {
 
 const indexes = new Map<string, RagIndex>();
 
+async function readRagDocText(absPath: string, docPath: string): Promise<string> {
+  if (isPdfFile(docPath)) {
+    try {
+      const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+      const data = new Uint8Array(fs.readFileSync(absPath));
+      const pdf = await pdfjs.getDocument({ data, useSystemFonts: true, isEvalSupported: false }).promise;
+      try {
+        const pages: string[] = [];
+        for (let p = 1; p <= pdf.numPages; p++) {
+          const page = await pdf.getPage(p);
+          const text = await extractPdfPageText(page);
+          page.cleanup();
+          if (text) pages.push(`## Page ${p}\n\n${text}`);
+        }
+        return pages.join('\n\n');
+      } finally {
+        await pdf.destroy();
+      }
+    } catch {
+      return '';
+    }
+  }
+  if (isImageFile(docPath) || isBinaryAssetPath(docPath)) return '';
+  return fs.readFileSync(absPath, 'utf8');
+}
+
 async function buildIndex(env: SystemEnv): Promise<RagIndex> {
-  const docs = env.staged.docs.map((d) => ({ path: d.path, text: fs.readFileSync(path.join(env.staged.dir, d.path), 'utf8') }));
+  const docs: { path: string; text: string }[] = [];
+  for (const d of env.staged.docs) {
+    const text = await readRagDocText(path.join(env.staged.dir, d.path), d.path);
+    if (text.trim()) docs.push({ path: d.path, text });
+  }
   const chunks = chunkDocs(docs);
   const bm25 = new Bm25(chunks, (c) => c.text);
   const vectors = await VectorIndex.build(chunks, (c) => c.text, taggedEmbedder(env, { system: 'rag', stage: 'embed' }));

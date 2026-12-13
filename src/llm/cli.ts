@@ -120,7 +120,13 @@ export function cursorModel(model: string, effort: LlmEffort | undefined): strin
  * that no knode call uses (see `codexExecArgs`). Research sessions, which keep
  * the rest of the person's config, turn them off too (src/research/launch.ts).
  */
-export const CODEX_SERVICES_OFF = ['-c', 'features.plugins=false', '-c', 'features.apps=false', '-c', 'analytics.enabled=false'];
+export const CODEX_SERVICES_OFF = [
+  '-c', 'features.plugins=false',
+  '-c', 'features.apps=false',
+  '-c', 'analytics.enabled=false',
+  '-c', 'features.skip_host_skill_discovery=true',
+  '-c', 'suppress_unstable_features_warning=true',
+];
 
 /** What a JSON request adds to the prompt where the wire has no JSON mode: an agent's loop. */
 export const JSON_DIRECTIVE = 'Respond with a single JSON object only — no prose, no markdown code fences.';

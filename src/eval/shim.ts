@@ -35,6 +35,12 @@ import { evalTempDir } from './tmp.js';
  * network) is tried again here, outside the slot, after a backoff.
  */
 
+export interface ShimImage {
+  data: Buffer;
+  mimeType: string;
+  sha256: string;
+}
+
 export interface ChatRequest {
   messages: ChatMessage[];
   json: boolean;
@@ -43,6 +49,8 @@ export interface ChatRequest {
   effort?: LlmEffort;
   /** Which system, stage and task the call is for (a remote worker's log, Tasks). */
   tag?: MeterTag;
+  /** Images attached to the request (extracted from OpenAI `image_url` / `input_image` parts). */
+  images?: ShimImage[];
 }
 
 export interface ChatResult {
@@ -80,10 +88,17 @@ export class CodexBackend implements ChatBackend {
     try {
       const schemaFile = path.join(cwd, 'schema.json');
       if (req.schema) fs.writeFileSync(schemaFile, JSON.stringify(req.schema));
+      const imagePaths: string[] = [];
+      for (const [idx, img] of (req.images ?? []).entries()) {
+        const ext = extForMime(img.mimeType);
+        const imgPath = path.join(cwd, `image-${String(idx + 1).padStart(3, '0')}.${ext}`);
+        fs.writeFileSync(imgPath, img.data);
+        imagePaths.push(imgPath);
+      }
       const cmd = cliCommand('codex-cli', this.opts.command ?? '');
       // the model catalog from a local copy (src/llm/codex-catalog.ts): a run can make a thousand calls an hour
       const r = await withCodexCatalog(resolveExecutable(cmd), this.opts.model, (catalog) => {
-        const args = codexExecArgs({ outFile, cwd, model: this.opts.model, effort: req.effort, speed: this.opts.speed, catalog });
+        const args = codexExecArgs({ outFile, cwd, model: this.opts.model, effort: req.effort, speed: this.opts.speed, images: imagePaths, catalog });
         if (req.schema) args.splice(args.length - 1, 0, '--output-schema', schemaFile);
         return runProcess(cmd, args, renderCliPrompt(req.messages, req.json), this.opts.timeoutMs ?? 900_000);
       }, exitFailure);
@@ -114,8 +129,24 @@ export class ClientBackend implements ChatBackend {
     const messages = req.schema
       ? [...req.messages, { role: 'user' as const, content: `Reply with JSON matching this schema:\n${JSON.stringify(req.schema)}` }]
       : req.messages;
-    const text = await this.client.complete(messages, { json: req.json || Boolean(req.schema), effort: req.effort, onUsage: (u) => (usage = u) });
-    return { text, usage, model: this.client.model };
+    const tmp = req.images?.length ? evalTempDir('shim-img') : null;
+    try {
+      const images = (req.images ?? []).map((img, idx) => {
+        const ext = extForMime(img.mimeType);
+        const imgPath = path.join(tmp!.root, `image-${String(idx + 1).padStart(3, '0')}.${ext}`);
+        fs.writeFileSync(imgPath, img.data);
+        return { path: imgPath, mimeType: img.mimeType };
+      });
+      const text = await this.client.complete(messages, {
+        json: req.json || Boolean(req.schema),
+        effort: req.effort,
+        ...(images.length ? { images } : {}),
+        onUsage: (u) => (usage = u),
+      });
+      return { text, usage, model: this.client.model };
+    } finally {
+      tmp?.cleanup();
+    }
   }
 }
 
@@ -307,7 +338,7 @@ export function shimState(opts: { cacheDir?: string; slots?: number; embeddingTo
 
 /** A task id's repeat marker (`<task>~r<n>`, `eval run --repeat`): part of a reply's cache key, so a repeat asks again. */
 export function repeatOf(task: string | undefined): string | null {
-  return task ? /~r\d+$/.exec(task)?.[0] ?? null : null;
+  return task ? /(?:~r\d+|~try\d+)+$/.exec(task)?.[0] ?? null : null;
 }
 
 export interface ShimOptions {
@@ -343,7 +374,7 @@ export interface Shim {
 /** How long the shim keeps an idle connection open: past any client's own idle timeout (undici's is 4 s, or the hint less 2 s). */
 export const KEEP_ALIVE_MS = 120_000;
 
-const ANSWER_STAGES = new Set(['answer', 'agent', 'query', 'emergence', 'mcp-ask']);
+const ANSWER_STAGES = new Set(['answer', 'agent', 'query', 'emergence', 'mcp-ask', 'mcp-vision', 'vision']);
 
 /**
  * Worth another try: Codex spent nothing and the cause should pass. A quota
@@ -355,6 +386,45 @@ export function retryableFailure(err: unknown): boolean {
   if ((err as { final?: boolean } | null)?.final) return false;
   if ((err as { usage?: CallUsage | null }).usage || isRefusal(msg)) return false;
   return /at capacity/i.test(msg) || classifyFailure(msg) === 'transient';
+}
+
+function extForMime(mimeType: string): string {
+  const lower = mimeType.toLowerCase();
+  if (lower.includes('jpeg') || lower.includes('jpg')) return 'jpg';
+  if (lower.includes('webp')) return 'webp';
+  if (lower.includes('gif')) return 'gif';
+  return 'png';
+}
+
+function parseDataUrlImage(url: string): ShimImage | null {
+  const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/.exec(url.trim());
+  if (!match) return null;
+  const mimeType = match[1].toLowerCase();
+  const data = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+  const sha256 = crypto.createHash('sha256').update(data).digest('hex');
+  return { data, mimeType, sha256 };
+}
+
+export function extractContentImages(content: unknown): ShimImage[] {
+  if (!Array.isArray(content)) return [];
+  const out: ShimImage[] = [];
+  for (const part of content) {
+    if (!part || typeof part !== 'object') continue;
+    const p = part as { type?: unknown; image_url?: unknown };
+    let url: string | null = null;
+    if (p.type === 'image_url') {
+      if (typeof p.image_url === 'string') url = p.image_url;
+      else if (p.image_url && typeof p.image_url === 'object' && typeof (p.image_url as { url?: unknown }).url === 'string') {
+        url = (p.image_url as { url: string }).url;
+      }
+    } else if (p.type === 'input_image' && typeof p.image_url === 'string') {
+      url = p.image_url;
+    }
+    if (!url) continue;
+    const parsed = parseDataUrlImage(url);
+    if (parsed) out.push(parsed);
+  }
+  return out;
 }
 
 function textOf(content: unknown): string {
@@ -399,6 +469,7 @@ export async function startShim(opts: ShimOptions): Promise<Shim> {
       role: m.role === 'assistant' ? 'assistant' : m.role === 'system' || m.role === 'developer' ? 'system' : 'user',
       content: textOf(m.content),
     }));
+    const images: ShimImage[] = raw.flatMap((m) => extractContentImages(m.content));
     const format = (body.response_format ?? {}) as { type?: string; json_schema?: { schema?: unknown; strict?: boolean } };
     const strictSchema = format.type === 'json_schema' && format.json_schema?.strict ? format.json_schema.schema : undefined;
     if (format.type === 'json_schema' && !strictSchema && format.json_schema?.schema) {
@@ -410,10 +481,20 @@ export async function startShim(opts: ShimOptions): Promise<Shim> {
       schema: strictSchema,
       effort: ANSWER_STAGES.has(tag.stage) ? opts.answerEffort : opts.buildEffort,
       tag,
+      ...(images.length ? { images } : {}),
     };
     const stream = body.stream === true;
     const repeat = repeatOf(tag.task);
-    const key = crypto.createHash('sha256').update(JSON.stringify([tag.system, messages, request.json, strictSchema ?? null, request.effort ?? null, ...(repeat ? [repeat] : [])])).digest('hex');
+    const imageHashes = images.map((img) => img.sha256);
+    const key = crypto.createHash('sha256').update(JSON.stringify([
+      tag.system,
+      messages,
+      request.json,
+      strictSchema ?? null,
+      request.effort ?? null,
+      ...(imageHashes.length ? [imageHashes] : []),
+      ...(repeat ? [repeat] : []),
+    ])).digest('hex');
 
     // headers now: a Codex call can outlast any client's header timeout
     res.writeHead(200, stream ? { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' } : { 'content-type': 'application/json' });
@@ -444,7 +525,7 @@ export async function startShim(opts: ShimOptions): Promise<Shim> {
             const r = opts.backend.selfLimiting ? await opts.backend.complete(request) : await slots.run(() => opts.backend.complete(request));
             const backend = r.backend ?? opts.backend.label;
             reply = { k: key, text: r.text, usage: r.usage, model: r.model, ms: Date.now() - t0, ...(r.worker ? { worker: r.worker } : {}), backend };
-            replies.put(reply);
+            if (reply.text.trim()) replies.put(reply);
             opts.meter.record({ ...tag, model: r.model, ms: reply.ms, ok: true, replayed: false, usage: r.usage, ...(r.worker ? { worker: r.worker } : {}), ...(r.pool ? { pool: r.pool } : {}), backend });
           } catch (err) {
             opts.meter.record({ ...tag, model: opts.backend.label, ms: Date.now() - t0, ok: false, replayed: false, usage: (err as { usage?: CallUsage | null }).usage ?? null, backend: opts.backend.label });

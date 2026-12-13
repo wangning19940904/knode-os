@@ -23,6 +23,8 @@ export interface ConversionOptions {
   vision?: VisionModel;
   maxPdfPages?: number;
   maxImageDimension?: number;
+  /** Optional context from parent Markdown document(s) embedding this file. */
+  hostContext?: string;
 }
 
 /**
@@ -99,12 +101,16 @@ export function conversionCacheKey(opts: ConversionOptions, rawRel?: string, var
   const head = !converter || LEGACY_KEY_CONVERTERS.has(converter.id) ? `v${version}` : `${converter.id}@${version}`;
   const usesVision = converter ? converter.usesVision === true : true;
   const vision = usesVision && opts.vision?.enabled ? opts.vision.label : 'no-vision';
+  const ctxDigest = usesVision && opts.hostContext?.trim()
+    ? `ctx:${crypto.createHash('sha256').update(opts.hostContext.trim()).digest('hex').slice(0, 12)}`
+    : null;
   return [
     head,
     vision,
     `pages:${pdfPageLimit(rawRel, opts)}`,
     `image:${opts.maxImageDimension ?? DEFAULT_MAX_IMAGE_DIMENSION}`,
     ...(variant ? [variant] : []),
+    ...(ctxDigest ? [ctxDigest] : []),
   ].join('|');
 }
 
@@ -165,6 +171,7 @@ export async function convertDocumentToMarkdown(
     vision: opts.vision,
     maxPdfPages: pdfPageLimit(rawRel, opts),
     maxImageDimension: opts.maxImageDimension,
+    ...(opts.hostContext ? { hostContext: opts.hostContext } : {}),
   };
   const result = await converter.convert(input);
   if (!result || typeof result.markdown !== 'string') throw new Error(`converter ${converter.id} returned no Markdown for ${rawRel}`);

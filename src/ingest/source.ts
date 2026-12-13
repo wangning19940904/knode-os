@@ -9,6 +9,7 @@ import { pluginRegistry } from '../plugins/registry.js';
 import { DocRoot } from '../types.js';
 import { isConvertibleFile } from './convert.js';
 import { isCodebaseFile } from './codebase/files.js';
+import { inlineEmbeddedImageSummaries } from './multimodal-context.js';
 
 /**
  * The indexed text of a source — the one place that knows where it lives.
@@ -110,7 +111,9 @@ function readSource(dataDir: string, rel: string, root: DocRoot): SourceText | n
   const abs = safePath(dataDir, rel);
   if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return null;
   const raw = fs.readFileSync(abs, 'utf8');
-  return { text: root === 'docs' ? normalizeSourceText(rel, raw) : raw, derived: false };
+  if (root !== 'docs') return { text: raw, derived: false };
+  const normalized = normalizeSourceText(rel, raw);
+  return { text: inlineEmbeddedImageSummaries(dataDir, rel, normalized), derived: false };
 }
 
 /**

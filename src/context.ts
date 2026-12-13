@@ -19,6 +19,8 @@ export interface AppContext {
    * whenever the config, or an agent its route may name, changes.
    */
   llm: LlmClient;
+  /** Optional vision-capable LLM override (e.g. task-tagged eval shim client for `knode_inspect_image`). */
+  vision?: LlmClient;
   /** Lazily-connected external live data sources (mysql / timescale / duckdb). */
   datasources: DataSourceRegistry;
   /**

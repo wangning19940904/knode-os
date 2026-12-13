@@ -1,4 +1,4 @@
-import { agentGrep, agentGrepCatalog } from './agents.js';
+import { agentGrep, agentGrepCatalog, agentGrepVision } from './agents.js';
 import { LADDER_ARMS } from './briefs.js';
 import { externalSystem, EXTERNAL_SYSTEMS } from './external.js';
 import { agentKnode, agentKnodeDelegate, agentKnodeFull, agentKnodePreflight, agentKnodeWiki, agentKnodeWikiFirst, agentKnodeWikiSources, knodeAsk, knodeAskHops, knodeSag } from './knode.js';
@@ -24,6 +24,7 @@ export const SYSTEMS: Record<string, () => SystemUnderTest> = {
   'agent-wiki-sources': llmWikiSources,
   'agent-grep': agentGrep,
   'agent-grep-catalog': agentGrepCatalog,
+  'agent-grep-vision': agentGrepVision,
   'agent-rag': agentRag,
   'rag-hybrid': ragHybrid,
   'rag-bm25': ragBm25,
@@ -53,6 +54,8 @@ export const SYSTEM_TRACKS: Record<string, readonly string[]> = {
   learning: [...LEARNING_SYSTEMS, 'agent-grep', 'knode-ask'],
   // cross-model-tier ROI track: pair with --system-models (e.g. agent-grep=<large>,agent-knode-full=<small>,knode-ask=<small>)
   roi: ['agent-grep', 'agent-knode-wiki-sources', 'agent-knode-full', 'knode-ask'],
+  // multimodal track: text-only grep floor vs on-demand vision grep vs compiled multimodal knode KB
+  multimodal: ['agent-grep', 'agent-grep-vision', 'agent-knode-full'],
 };
 
 /**
@@ -61,7 +64,7 @@ export const SYSTEM_TRACKS: Record<string, readonly string[]> = {
  * and the two arms that each change one thing of a ladder arm (docs/design/38 §5.2): arm C with leave to answer
  * from the pages, and arm A with a catalog of its documents.
  */
-export const DIAGNOSTIC_SYSTEMS = ['agent-knode', 'agent-knode-wiki', 'knode-ask-hops', 'agent-knode-wiki-first', 'agent-grep-catalog', 'agent-knode-delegate', 'agent-knode-preflight'] as const;
+export const DIAGNOSTIC_SYSTEMS = ['agent-knode', 'agent-knode-wiki', 'knode-ask-hops', 'agent-knode-wiki-first', 'agent-grep-catalog', 'agent-grep-vision', 'agent-knode-delegate', 'agent-knode-preflight'] as const;
 
 /** System ids with every track name replaced by its systems, in order, each once. */
 export function expandSystems(ids: readonly string[]): string[] {

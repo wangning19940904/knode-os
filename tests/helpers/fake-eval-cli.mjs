@@ -138,6 +138,10 @@ async function session(cwd, out) {
     await sleep(40);
   }
   if (slow) await sleep(slow);
+  if (prompt.includes('EMPTY_MAIN')) {
+    emit({ type: 'turn.completed', usage: USAGE });
+    return;
+  }
   emit({ type: 'item.completed', item: { type: 'agent_message', text: answer } });
   emit({ type: 'turn.completed', usage: USAGE });
   if (out) fs.writeFileSync(out, answer);
@@ -161,6 +165,10 @@ async function closingTurn(out) {
     emit({ type: 'item.completed', item: { id: 'item_0', type: 'agent_message', text: 'I will read one more file.' } });
     emit({ type: 'item.started', item: { id: 'item_1', type: 'command_execution', command: 'cat more.md', status: 'in_progress' } });
     await sleep(20_000);
+    return;
+  }
+  if (process.env.FAKE_EMPTY_CLOSING) {
+    emit({ type: 'turn.completed', usage: CLOSING_TOTAL });
     return;
   }
   const answer = `closing turn of ${thread}: ${prompt.trim().slice(0, 40)}\nFinal answer: 高级数据工程师`;

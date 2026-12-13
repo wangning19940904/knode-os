@@ -21,7 +21,7 @@ import { currentRemote } from '../placement.js';
 import { listFiles } from '../pack.js';
 import { citationsIn } from '../prompts.js';
 import type { Citation, KnowledgeUnit, PageCitation, Task } from '../types.js';
-import { AGENT_BRIEF, agentMaxSteps, armBrief } from './agents.js';
+import { AGENT_BRIEF, agentMaxSteps, armBrief, hasVisualAssets } from './agents.js';
 import { catalogGuide } from '../../mcp/catalog-guide.js';
 import { questionKindGuide } from '../../mcp/question-kinds.js';
 import { buildPreflightMap, formatPreflightMap } from '../../pack/preflight.js';
@@ -262,6 +262,7 @@ function toolHost(s: KnodeState, tools: string[], env: Pick<SystemEnv, 'shim'>):
     return {
       ...base,
       llm: shimClient(env, { system: tag.system, stage: 'mcp-ask', task: tag.task }),
+      vision: shimClient(env, { system: tag.system, stage: 'mcp-vision', task: tag.task }),
       ...(env.shim.embedder ? { embedder: taggedEmbedder(env, { system: tag.system, stage: 'mcp-embed', task: tag.task }) } : {}),
     };
   }, tools);
@@ -1042,6 +1043,9 @@ function wikiAndSourcesArm(id: string, label: string, has: string): SystemUnderT
  */
 export const KNODE_FULL_TOOLS = ['knode_search', 'knode_graph_search', 'knode_claims', 'knode_query', 'knode_resolve', 'knode_survey', 'knode_table'];
 export const KNODE_DELEGATE_TOOLS = [...KNODE_FULL_TOOLS, 'knode_ask'];
+export const KNODE_VISUAL_EXTRA_TOOLS = ['knode_read', 'knode_inspect_image'] as const;
+const MULTIMODAL_HAS_NOTE = 'This collection also includes visual/PDF files under raw/docs/: you additionally have `knode_read` (reads the compiled Markdown transcription/sidecar of any PDF or image under raw/docs/ with section/outline/offset slicing) and `knode_inspect_image(path, question, page?, pages?)` (re-inspects an original image or 1–3 PDF pages directly with Vision).';
+const MULTIMODAL_GUIDE_NOTE = 'Multimodal verification: first locate candidate images or PDF pages through the Preflight map, wiki/, `knode_search`, `knode_table`, `knode_claims`, and `knode_read` (on converted PDF/image Markdown); when a question depends on fine-grained chart values, diagram arrow directions/conditions, handwritten notes, or layout details, verify the exact candidate file or page(s) directly with `knode_inspect_image`. Premise & abstention discipline: if the asked entity, benchmark/metric, chart/figure type, or page detail is absent, redacted, or only a different/related item appears (e.g. a logo instead of a chart, or another benchmark/axis than asked), state plainly at the start of `Final answer:` that the requested information is not provided or cannot be determined — never drop the caveat or report a substitute item as the final answer.';
 
 /** Arm D's sentence of the shared brief: arm C's folder, and knode's retrieval tools beside it. */
 /** Arm C's sentence: the knode wiki and the sources beside it, where its pages' links point. */
@@ -1057,7 +1061,7 @@ export const KNODE_WIKI_FIRST_HAS = WIKI_FIRST_HAS('wiki/, generated pages; wiki
 
 export const PREFLIGHT_HAS = 'A zero-LLM Preflight Knowledge Map (matched entities/aliases, 1-hop/2-hop graph bridges, multi-hop chain leads, candidate directories, top ranked + bridge files, matched table facts, and key claims) is pre-injected before the question.';
 
-export const PREFLIGHT_GUIDE = 'Preflight map: use the injected entities, 1-hop/2-hop bridges, chain leads, candidate directories, files, table facts, and claims as Hop 1–2 starting leads — never assume the #1 file or partial hits are exhaustive. Primary-entity rule: for an entity\'s exact measurements, dates, exclusions (e.g. ghostwritten/uncredited works), or ranking criteria, always read the entity\'s own `[primary]` document or authoritative summary table rather than trusting a passing or rounded mention in another article. Rename/predecessor check: inspect `wiki/entities/` and `(RENAME/HISTORY)` claims for former names so events under a predecessor name are not conflated with the asked name. Multi-entity fan-out (>=3 entities, top-N rankings, or cross-entity attribute lists): run ONE `knode_query` (SQL over `v_claims`/`v_table_facts`) or `knode_claims`/`knode_table` call first to batch-fetch values, reserving step budget to verify ranking criteria (e.g. assets vs market cap) and missing attributes in `raw/docs/`. For multi-hop questions (2–4 hops), use `rg` directly on `raw/docs/` once an intermediate entity name is known, and call `knode_graph_search` or `knode_search` (mode="sag") only when wording differs or `rg` misses — never decline solely because an MCP tool (especially `knode_resolve` or `knode_claims`) returned empty or incomplete results; always verify in `raw/docs/` while step budget remains. If the asked person/entity has no record, state plainly in `Final answer:` that it is not recorded without volunteering another person/entity\'s answer. For timelines, list only milestone entries where status, owner, metric, or decision actually changed and merge unchanged consecutive weekly repeats; check formula conventions (e.g. negative base denominators and standard D&A scope).';
+export const PREFLIGHT_GUIDE = 'Preflight map: use the injected entities, 1-hop/2-hop bridges, chain leads, topic communities, candidate directories, files, table facts, and claims as Hop 1–2 starting leads — never assume the #1 file or partial hits are exhaustive. Anti-early-stop & primary-entity rule: never stop after a `wiki/` summary or single snippet — verify exact measurements, dates, exclusions, and chronological/causal sequence directly in the entity\'s `[primary]` file or cited `raw/docs/` (do not let a wiki summary anchor you on a later/adjacent event when the source text lists multiple events in sequence). Current-vs-historical priority & disambiguation: when a source reports both a current/widely-used standard and a historical/deprecated value (e.g. 2048-bit vs insecure 1024-bit), lead `Final answer:` with the current standard and mention the historical value as context; when a question uses a generic subject within a broad topic (e.g. "the storm" under a whole season), do not anchor on the first Preflight entity — grep the question\'s exact distinctive cues (e.g. "finally", specific verbs/qualifiers) across all topic docs to identify the exact matching entity before answering. When a source states only a relative or broad period/qualifier (e.g. "a decade after X" or "early 1980s"), check the target entities\' own `raw/docs/` for any more exact date first, and quote the exact source phrasing in `Final answer:` without guessing or computing an unstated calendar year. Rename/predecessor check: inspect `wiki/entities/` and `(RENAME/HISTORY)` claims for former names so events under a predecessor name are not conflated with the asked name. Multi-entity fan-out (>=3 entities, top-N rankings, or cross-entity attribute lists): run ONE `knode_query` (SQL over `v_claims`/`v_table_facts`) or `knode_claims`/`knode_table` call first to batch-fetch values, reserving step budget to verify ranking criteria and missing attributes in `raw/docs/`. For multi-hop questions (2–4 hops), use `rg` directly on `raw/docs/` once an intermediate entity is known, and call `knode_graph_search` or `knode_search` (mode="sag") when wording differs or `rg` misses; if a forward hop is missing, search backwards from the question\'s target clause (meet-in-the-middle) while step budget remains, and if a bridge is truly unstated in the corpus, report the verified endpoint evidence clearly alongside the gap rather than a bare refusal. For global synthesis lists (`{"items":[...]}`), first inspect the injected `wiki/communities/` (or `wiki/entities/`) pages to build a top-level thematic skeleton, then use remaining budget to verify key details across `raw/docs/` (avoid stopping early after narrow `-m 2/-m 5` greps); critically, do NOT expand "every fact" into 12–20 atomic sub-facts even if the schema allows up to 20 items — synthesize related sub-details, actors, and dates into 3–6 high-level, self-contained core findings directly answering each dimension of the prompt. If the asked person/entity has no record at all, state plainly in `Final answer:` that it is not recorded without volunteering a substitute entity. For timelines, list only distinct state transitions/milestones (raised, changed, reassigned, closed) and merge unchanged consecutive weekly repeats; check formula conventions (e.g. negative base denominators and standard D&A scope).';
 
 export const AGENT_KNODE_FULL_HAS = `${KNODE_WIKI_FIRST_HAS} You also have knode's retrieval tools (on the MCP server knode) over an index built from the same documents: ${KNODE_FULL_TOOLS.join(', ')}. Their results name documents as raw/docs/<path> and pages as wiki/<page>, the paths of the current directory. A tool call counts against the budget as a command does. ${PREFLIGHT_HAS}`;
 
@@ -1099,7 +1103,11 @@ export function agentKnodeFull(variant?: ArmDVariant): SystemUnderTest {
     ...(variant?.group ? { group: variant.group } : {}),
     async answer(task, prompt, env) {
       const s = stateFor(env);
-      const host = await toolHost(s, enabledTools, env);
+      const visualCorpus = hasVisualAssets(env.staged.docs);
+      const sessionTools = visualCorpus
+        ? [...new Set([...enabledTools, ...KNODE_VISUAL_EXTRA_TOOLS])]
+        : enabledTools;
+      const host = await toolHost(s, sessionTools, env);
       await env.quota.wait();
       let preflightBlock = '';
       if (preflight) {
@@ -1113,8 +1121,13 @@ export function agentKnodeFull(variant?: ArmDVariant): SystemUnderTest {
       // arm C's folder: the pages and the sources where their links point
       const copy = wikiWithSources(path.join(s.ws, 'wiki'), env.staged.dir, 'wiki', 'raw/docs');
       try {
+        const sessionHas = [
+          variant?.has ? `${baseHas} ${variant.has}` : baseHas,
+          ...(visualCorpus ? [MULTIMODAL_HAS_NOTE] : []),
+        ].join(' ');
+        const sessionGuide = visualCorpus ? `${guide}\n\n${MULTIMODAL_GUIDE_NOTE}` : guide;
         const fullPrompt = [
-          armBrief(variant?.has ? `${baseHas} ${variant.has}` : baseHas, guide),
+          armBrief(sessionHas, sessionGuide),
           ...(preflightBlock ? [preflightBlock] : []),
           prompt,
         ].join('\n\n');
@@ -1125,7 +1138,7 @@ export function agentKnodeFull(variant?: ArmDVariant): SystemUnderTest {
           effort: env.models.answerEffort,
           maxSteps: agentMaxSteps(),
           prompt: fullPrompt,
-          mcp: { name: 'knode', url: taggedMcpUrl(host.url, id, task.id), token: host.secret, enabledTools },
+          mcp: { name: 'knode', url: taggedMcpUrl(host.url, id, task.id), token: host.secret, enabledTools: sessionTools },
         });
         recordAgent(env.meter, { system: id, stage: 'agent', task: task.id }, env.models.model, r);
         if (variant?.after && !r.error) await variant.after(await open(s), task, { text: r.text }, env);

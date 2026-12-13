@@ -191,11 +191,11 @@ function claimRelevance(statement: string, terms: readonly string[]): number {
   return hits;
 }
 
-function isGlobalOrAggregationQuestion(question: string): boolean {
-  if (/所有|全部|列出|列举|统计|汇总|哪些|共有|多少家|对比|比较|排序|总览|概览|总结|清单|缺席|没有更新|矛盾|不一致/.test(question)) {
+export function isGlobalOrAggregationQuestion(question: string): boolean {
+  if (/所有|全部|列出|列举|统计|汇总|哪些|共有|多少家|对比|比较|排序|总览|概览|总结|清单|缺席|没有更新|矛盾|不一致|阐述|梳理|概述|影响|后果|主要事件|发展历程/.test(question)) {
     return true;
   }
-  return /\b(?:all|every|list|summarize|summary|overview|compare|rank|aggregate|count|how many|across|disagree|conflict|missing|without|zero)\b/i.test(question);
+  return /\b(?:all|every|list|summarize|summary|overview|compare|rank|aggregate|count|how many|across|disagree|conflict|missing|without|zero|describe|characterize|outline|key events|major|various|scope|consequences|developments|how have|reshape)\b/i.test(question);
 }
 
 async function fetchSemanticEntities(
@@ -534,8 +534,12 @@ async function fetchGlobalContext(
       .query<{ n: number }>(`SELECT count(*)::int AS n FROM documents WHERE root = 'docs' AND status = 'indexed'`)
       .catch(() => []),
     ctx.store
-      .query<{ path: string; title: string | null }>(
-        `SELECT path, title FROM documents WHERE root = 'wiki' AND path LIKE 'wiki/communities/%' AND path <> 'wiki/communities/index.md' AND status = 'indexed' ORDER BY path LIMIT 40`,
+      .query<{ path: string; title: string | null; excerpt?: string | null }>(
+        `SELECT d.path, d.title, c.content AS excerpt
+         FROM documents d
+         LEFT JOIN chunks c ON c.document_id = d.id AND c.seq = 0
+         WHERE d.root = 'wiki' AND d.path LIKE 'wiki/communities/%' AND d.path <> 'wiki/communities/index.md' AND d.status = 'indexed'
+         ORDER BY d.path LIMIT 40`,
       )
       .catch(() => []),
   ]);
@@ -543,13 +547,13 @@ async function fetchGlobalContext(
   const terms = [...questionTermsForRanking(question), ...entityNames.map((n) => n.toLowerCase())];
   const ranked = commDocs
     .map((doc) => ({
-      doc,
-      score: claimRelevance(`${doc.path} ${doc.title ?? ''}`, terms),
+      doc: { path: doc.path, title: doc.title },
+      score: claimRelevance(`${doc.path} ${doc.title ?? ''}`, terms) * 2 + claimRelevance((doc.excerpt ?? '').slice(0, 1200), terms),
     }))
     .sort((left, right) => right.score - left.score);
   const communities = ranked
     .filter((item) => item.score > 0)
-    .slice(0, 3)
+    .slice(0, 4)
     .map((item) => item.doc);
   if (!communities.length && commDocs.length > 0) {
     communities.push({ path: 'wiki/communities/index.md', title: 'Topic Communities Index' });
@@ -1064,7 +1068,7 @@ export function formatPreflightMap(map: PreflightMap, maxChars = DEFAULT_MAX_CHA
 
   const header: string[] = [
     '## Preflight Knowledge Map (starting index only — not exhaustive)',
-    'Treat these hits as starting leads (Hop 1–2), NOT an exhaustive or guaranteed-exact match; a look-alike event, entity, or period can rank #1. Primary-entity rule: for an entity\'s exact measurements, dates, exclusions, or rankings, read its `[primary]` document or authoritative table rather than trusting a passing/approximate mention in another article. Rename/history check: when `(RENAME/HISTORY)` claims or `wiki/entities/` show a name change, verify whether an event occurred under the asked name or a predecessor. For multi-entity fan-out (>=3 entities), rankings, counts, or timelines, start with one `knode_query` / `knode_table` / `knode_claims` call to fetch the batch, then use remaining budget to verify ranking criteria and missing subjects in `raw/docs/`. For multi-hop chains, follow intermediate entities via `knode_resolve` / `knode_graph_search` / `knode_search` (mode="sag") whenever `rg` misses — do not decline while step budget remains. When the asked person/entity has no record, state plainly in `Final answer:` that it is not recorded without volunteering a substitute entity\'s answer.',
+    'Starting leads only (Hop 1–2); a look-alike/generic subject can rank #1. Anti-early-stop rule: never stop on a `wiki/` summary or snippet — verify numbers, qualifiers, and chronological/causal order in `[primary]`/`raw/docs/` (check other candidate docs; quote relative dates verbatim without guessing a year; lead with current/standard values over historical ones; for generic subjects like "the storm", grep exact question cues across topic docs). Check `(RENAME/HISTORY)`/`wiki/entities/`. For fan-out/rankings/counts/timelines, start with `knode_query`/`knode_table`/`knode_claims` then verify in `raw/docs/` (timelines: distinct state transitions/milestones only). On global lists, use `wiki/communities/` for thematic skeleton, verify in `raw/docs/`, and synthesize 3–6 high-level findings (never 12–20 fragments). For multi-hop chains, search forward + backward (meet-in-the-middle) via `rg`/`knode_graph_search`/`knode_search`; report verified endpoints + gap if unstated. If absent, state plainly.',
   ];
   if (map.corpusDocCount && map.corpusDocCount > 0) {
     header.push(`_Corpus size: ${map.corpusDocCount} indexed documents. For global counts/lists/absences, use \`knode_query\` / \`knode_claims\` / \`knode_table\` or full-directory \`rg\` rather than only the top files below._`);

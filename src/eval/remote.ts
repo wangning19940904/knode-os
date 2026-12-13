@@ -1311,7 +1311,7 @@ export function judgeAgent(provider: string, model: string, effort?: string): { 
 export async function publishAgent(scope: PackScope, opts: AgentRunOptions, here: () => Promise<AgentRunResult>, leaves: boolean): Promise<AgentRunResult> {
   const remote = scope.remote;
   const toolsLeave = !opts.mcp || ('url' in opts.mcp && Boolean(opts.mcp.enabledTools?.length));
-  const eligible: EvalEligible = leaves && scope.leaves && opts.sandbox === 'read-only' && Boolean(opts.model) && toolsLeave ? 'any' : 'local';
+  const eligible: EvalEligible = leaves && scope.leaves && opts.sandbox === 'read-only' && Boolean(opts.model) && toolsLeave && !opts.disableViewImage ? 'any' : 'local';
   const t0 = Date.now();
   let archive: { sha256: string; bytes: number } | null = null;
   let mcp: EvalSessionSpec['mcp'] = null;

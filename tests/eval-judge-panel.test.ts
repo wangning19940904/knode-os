@@ -2,7 +2,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { deterministicNumericGrade, Judge, medianGradeVerdict, type GradeItem, type GradeVerdict } from '../src/eval/judge.js';
+import {
+  canonicalGradeKey,
+  consensusListPairs,
+  deterministicNumericGrade,
+  Judge,
+  medianGradeVerdict,
+  type GradeItem,
+  type GradeVerdict,
+} from '../src/eval/judge.js';
 import { Meter } from '../src/eval/meter.js';
 import type { ChatMessage, LlmClient } from '../src/llm/client.js';
 
@@ -187,5 +195,163 @@ describe('medianGradeVerdict and 3-judge disagreement panel', () => {
     expect(panelIds).not.toContain('sysA:q-unanimous~p2');
     expect(panelIds).not.toContain('sysA:q-numeric~p2');
     expect(panelIds).not.toContain('sysB:q-numeric~p2');
+  });
+
+  it('deduplicates canonically identical Final answer lines across systems so they share one verdict', async () => {
+    const seenBatches: { id: string; answer: string }[][] = [];
+    const client = {
+      label: 'mock-dedup-judge',
+      async complete(): Promise<string> {
+        throw new Error('unused');
+      },
+      async completeJson<T>(messages: ChatMessage[]): Promise<T> {
+        const userMsg = messages.find((m) => m.role === 'user')?.content ?? '';
+        const parsed = JSON.parse(userMsg) as { items: { id: string; answer: string }[] };
+        seenBatches.push(parsed.items);
+        return {
+          verdicts: parsed.items.map((entry) => ({
+            id: entry.id,
+            score: 2,
+            keypoints: [0],
+            abstained: false,
+            hallucinated: false,
+            reason: 'matched',
+          })),
+        } as T;
+      },
+    } as unknown as LlmClient;
+
+    const items: GradeItem[] = [
+      {
+        id: 'sysA:q1',
+        question: 'Which country is it?',
+        reference: 'Paraguay',
+        answer: 'Longer explanation citing doc A.\nFinal answer: Paraguay.',
+      },
+      {
+        id: 'sysB:q1',
+        question: 'Which country is it?',
+        reference: 'Paraguay',
+        answer: 'Short note.\nFinal answer: Paraguay',
+      },
+      {
+        id: 'sysA:q2',
+        question: 'What was 2023 FCF?',
+        reference: '$0.389 billion',
+        answer: 'Computed from table.\nFinal answer: $0.389 billion',
+      },
+      {
+        id: 'sysB:q2',
+        question: 'What was 2023 FCF?',
+        reference: '$0.389 billion',
+        answer: 'Final answer: 0.389 billion',
+      },
+      {
+        id: 'sysA:kp',
+        question: 'Summarize findings',
+        reference: 'A and B',
+        keypoints: ['point A', 'point B'],
+        answer: 'Only mentions point A.\nFinal answer: Summary',
+      },
+      {
+        id: 'sysB:kp',
+        question: 'Summarize findings',
+        reference: 'A and B',
+        keypoints: ['point A', 'point B'],
+        answer: 'Mentions point A and point B.\nFinal answer: Summary',
+      },
+    ];
+
+    expect(canonicalGradeKey(items[0])).toBe(canonicalGradeKey(items[1]));
+    expect(canonicalGradeKey(items[2])).toBe(canonicalGradeKey(items[3]));
+    expect(canonicalGradeKey(items[4])).not.toBe(canonicalGradeKey(items[5]));
+
+    const judge = new Judge({
+      client,
+      meter: new Meter(),
+      cacheFile: path.join(tmp, 'judge-dedup.jsonl'),
+      dedupCanonical: true,
+    });
+    const out = await judge.gradeAnswers(items);
+    expect(out.size).toBe(6);
+    expect(out.get('sysA:q1')?.score).toBe(2);
+    expect(out.get('sysB:q1')?.score).toBe(2);
+    expect(out.get('sysA:q2')?.score).toBe(2);
+    expect(out.get('sysB:q2')?.score).toBe(2);
+
+    const judgedIds = seenBatches.flat().map((entry) => entry.id);
+    expect(judgedIds).toEqual(expect.arrayContaining(['sysB:q1', 'sysB:q2', 'sysA:kp', 'sysB:kp']));
+    expect(judgedIds).not.toContain('sysA:q1');
+    expect(judgedIds).not.toContain('sysA:q2');
+  });
+});
+
+describe('consensusListPairs and matchList 3-judge panel', () => {
+  it('keeps pairs with >=2 votes across three matchings and preserves 1-to-1 validity', () => {
+    const consensus = consensusListPairs(
+      [
+        [[0, 0], [1, 2]],
+        [[0, 0], [1, 1]],
+        [[0, 0], [1, 1], [2, 2]],
+      ],
+      3,
+      3,
+    );
+    expect(consensus).toEqual([[0, 0], [1, 1]]);
+  });
+
+  it('deduplicates identical lists and runs a 3-judge permuted panel on disagreed/partial matchList items', async () => {
+    const seenOrders: Record<string, string[]> = {};
+    const client = {
+      label: 'mock-list-judge',
+      async complete(): Promise<string> {
+        throw new Error('unused');
+      },
+      async completeJson<T>(messages: ChatMessage[]): Promise<T> {
+        const userMsg = messages.find((m) => m.role === 'user')?.content ?? '';
+        const parsed = JSON.parse(userMsg) as { items: { id: string; predicted: string[]; gold: string[] }[] };
+        const verdicts = parsed.items.map((item) => {
+          seenOrders[item.id] = item.predicted;
+          const pairs: [number, number][] = [];
+          for (let predIdx = 0; predIdx < item.predicted.length; predIdx++) {
+            const predText = item.predicted[predIdx];
+            for (let goldIdx = 0; goldIdx < item.gold.length; goldIdx++) {
+              const goldText = item.gold[goldIdx];
+              const predBody = predText.replace(/^\d+:\s*/, '');
+              const goldBody = goldText.replace(/^\d+:\s*/, '');
+              if (predBody === goldBody) {
+                // Pass 1 simulates a harsh judge dropping "Beta" on sysA:t1; panel2 & panel3 match it
+                if (item.id === 'sysA:t1' && predBody === 'Beta') continue;
+                pairs.push([predIdx, goldIdx]);
+              }
+            }
+          }
+          return { id: item.id, pairs };
+        });
+        return { verdicts } as T;
+      },
+    } as unknown as LlmClient;
+
+    const judge = new Judge({
+      client,
+      meter: new Meter(),
+      cacheFile: path.join(tmp, 'judge-list.jsonl'),
+      panelOnDisagree: true,
+    });
+
+    const out = await judge.matchList([
+      { id: 'sysA:t1', predicted: ['Alpha', 'Beta', 'Gamma'], gold: ['Alpha', 'Beta'] },
+      { id: 'sysB:t1', predicted: ['Alpha', 'Beta', 'Gamma'], gold: ['Alpha', 'Beta'] },
+      { id: 'sysA:t2', predicted: ['OnlyOne'], gold: ['OnlyOne'] },
+    ]);
+
+    expect(out.get('sysA:t1')?.pairs).toEqual([[0, 0], [1, 1]]);
+    expect(out.get('sysB:t1')?.pairs).toEqual([[0, 0], [1, 1]]);
+    expect(out.get('sysA:t2')?.pairs).toEqual([[0, 0]]);
+    expect(seenOrders['sysB:t1']).toBeUndefined();
+    expect(seenOrders['sysA:t1~p2']).toBeDefined();
+    expect(seenOrders['sysA:t1~p3']).toBeDefined();
+    expect(seenOrders['sysA:t1~p2']).not.toEqual(seenOrders['sysA:t1']);
+    expect(seenOrders['sysA:t2~p2']).toBeUndefined();
   });
 });
