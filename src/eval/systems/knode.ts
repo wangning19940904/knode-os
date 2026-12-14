@@ -1046,6 +1046,8 @@ export const KNODE_DELEGATE_TOOLS = [...KNODE_FULL_TOOLS, 'knode_ask'];
 export const KNODE_VISUAL_EXTRA_TOOLS = ['knode_read', 'knode_inspect_image'] as const;
 const MULTIMODAL_HAS_NOTE = 'This collection also includes visual/PDF files under raw/docs/: you additionally have `knode_read` (reads the compiled Markdown transcription/sidecar of any PDF or image under raw/docs/ with section/outline/offset slicing) and `knode_inspect_image(path, question, page?, pages?)` (re-inspects an original image or 1–3 PDF pages directly with Vision).';
 const MULTIMODAL_GUIDE_NOTE = 'Multimodal verification: first locate candidate images or PDF pages through the Preflight map, wiki/, `knode_search`, `knode_table`, `knode_claims`, and `knode_read` (on converted PDF/image Markdown); when a question depends on fine-grained chart values, diagram arrow directions/conditions, handwritten notes, or layout details, verify the exact candidate file or page(s) directly with `knode_inspect_image`. Premise & abstention discipline: if the asked entity, benchmark/metric, chart/figure type, or page detail is absent, redacted, or only a different/related item appears (e.g. a logo instead of a chart, or another benchmark/axis than asked), state plainly at the start of `Final answer:` that the requested information is not provided or cannot be determined — never drop the caveat or report a substitute item as the final answer.';
+const MULTIMODAL_NO_INSPECT_HAS_NOTE = 'This collection also includes visual/PDF files under raw/docs/: you additionally have `knode_read` (reads the compiled Markdown transcription/sidecar of any PDF or image under raw/docs/ with section/outline/offset slicing).';
+const MULTIMODAL_NO_INSPECT_GUIDE_NOTE = 'Multimodal verification: locate candidate images or PDF pages through the Preflight map, wiki/, `knode_search`, `knode_table`, `knode_claims`, and `knode_read` (on converted PDF/image Markdown). Premise & abstention discipline: if the asked entity, benchmark/metric, chart/figure type, or page detail is absent, redacted, or only a different/related item appears (e.g. a logo instead of a chart, or another benchmark/axis than asked), state plainly at the start of `Final answer:` that the requested information is not provided or cannot be determined — never drop the caveat or report a substitute item as the final answer.';
 
 /** Arm D's sentence of the shared brief: arm C's folder, and knode's retrieval tools beside it. */
 /** Arm C's sentence: the knode wiki and the sources beside it, where its pages' links point. */
@@ -1088,7 +1090,9 @@ export interface ArmDVariant {
   has?: string;
   tools?: string[];
   guideExtra?: string;
+  guideOverride?: string;
   preflight?: boolean;
+  disableVisualInspect?: boolean;
   after?: (ctx: AppContext, task: Task, answer: { text: string }, env: SystemEnv) => Promise<void>;
 }
 
@@ -1096,16 +1100,20 @@ export function agentKnodeFull(variant?: ArmDVariant): SystemUnderTest {
   const id = variant?.id ?? 'agent-knode-full';
   const enabledTools = variant?.tools ?? KNODE_FULL_TOOLS;
   const preflight = variant?.preflight ?? true;
-  const baseHas = preflight ? AGENT_KNODE_FULL_HAS : AGENT_KNODE_FULL_HAS.replace(` ${PREFLIGHT_HAS}`, '');
-  const baseGuide = knodeFullGuide(preflight);
+  const toolsListedHas = variant?.tools
+    ? AGENT_KNODE_FULL_HAS.replace(KNODE_FULL_TOOLS.join(', '), enabledTools.join(', '))
+    : AGENT_KNODE_FULL_HAS;
+  const baseHas = preflight ? toolsListedHas : toolsListedHas.replace(` ${PREFLIGHT_HAS}`, '');
+  const baseGuide = variant?.guideOverride ?? knodeFullGuide(preflight);
   const guide = variant?.guideExtra ? `${baseGuide}\n\n${variant.guideExtra}` : baseGuide;
   return knodeSystem(id, variant?.label ?? 'Codex agent reading the knode wiki and the sources, with knode retrieval tools', 'agent', true, {
     ...(variant?.group ? { group: variant.group } : {}),
     async answer(task, prompt, env) {
       const s = stateFor(env);
       const visualCorpus = hasVisualAssets(env.staged.docs);
+      const visualExtraTools = variant?.disableVisualInspect ? ['knode_read'] : [...KNODE_VISUAL_EXTRA_TOOLS];
       const sessionTools = visualCorpus
-        ? [...new Set([...enabledTools, ...KNODE_VISUAL_EXTRA_TOOLS])]
+        ? [...new Set([...enabledTools, ...visualExtraTools])]
         : enabledTools;
       const host = await toolHost(s, sessionTools, env);
       await env.quota.wait();
@@ -1121,11 +1129,13 @@ export function agentKnodeFull(variant?: ArmDVariant): SystemUnderTest {
       // arm C's folder: the pages and the sources where their links point
       const copy = wikiWithSources(path.join(s.ws, 'wiki'), env.staged.dir, 'wiki', 'raw/docs');
       try {
+        const mmHas = variant?.disableVisualInspect ? MULTIMODAL_NO_INSPECT_HAS_NOTE : MULTIMODAL_HAS_NOTE;
+        const mmGuide = variant?.disableVisualInspect ? MULTIMODAL_NO_INSPECT_GUIDE_NOTE : MULTIMODAL_GUIDE_NOTE;
         const sessionHas = [
           variant?.has ? `${baseHas} ${variant.has}` : baseHas,
-          ...(visualCorpus ? [MULTIMODAL_HAS_NOTE] : []),
+          ...(visualCorpus ? [mmHas] : []),
         ].join(' ');
-        const sessionGuide = visualCorpus ? `${guide}\n\n${MULTIMODAL_GUIDE_NOTE}` : guide;
+        const sessionGuide = visualCorpus ? `${guide}\n\n${mmGuide}` : guide;
         const fullPrompt = [
           armBrief(sessionHas, sessionGuide),
           ...(preflightBlock ? [preflightBlock] : []),
@@ -1181,6 +1191,36 @@ export function agentKnodePreflight(): SystemUnderTest {
     id: 'agent-knode-preflight',
     label: 'Codex agent with preflight knode knowledge map, wiki, and retrieval tools',
     preflight: true,
+  });
+}
+
+/** Ablation: Arm D without the zero-LLM Preflight Knowledge Map (keeps wiki, sources, and all structured MCP tools). */
+export function agentKnodeNoPreflight(): SystemUnderTest {
+  return agentKnodeFull({
+    id: 'agent-knode-no-preflight',
+    label: 'Arm D ablation without zero-LLM Preflight Knowledge Map',
+    preflight: false,
+  });
+}
+
+/** Ablation: Arm D with Preflight and hybrid knode_search only (removes graph, claims, SQL, resolve, survey, and table tools). */
+export function agentKnodeSearchOnly(): SystemUnderTest {
+  return agentKnodeFull({
+    id: 'agent-knode-search-only',
+    label: 'Arm D ablation with hybrid knode_search only (no structured graph/claims/SQL/table MCP tools)',
+    preflight: true,
+    tools: ['knode_search'],
+    guideOverride: 'Use the injected Preflight Knowledge Map as Hop 1–2 starting leads, combine `knode_search` (hybrid/SAG retrieval) with shell `rg` and `sed -n`/`cat` over `raw/docs/` and `wiki/`, and always verify exact facts, dates, and exclusions directly in `raw/docs/`. For global synthesis lists (`{"items":[...]}`), inspect `wiki/communities/` and `wiki/entities/` first and synthesize into 3–6 concise, self-contained core findings. If the asked entity or premise is absent, state plainly in `Final answer:` that it is not recorded.',
+  });
+}
+
+/** Ablation: Arm D on multimodal corpora without on-demand knode_inspect_image (compiled visual sidecars + knode_read only). */
+export function agentKnodeMmNoInspect(): SystemUnderTest {
+  return agentKnodeFull({
+    id: 'agent-knode-mm-no-inspect',
+    label: 'Arm D multimodal ablation with compiled visual sidecars only (no knode_inspect_image)',
+    preflight: true,
+    disableVisualInspect: true,
   });
 }
 
