@@ -1,0 +1,71 @@
+\section{The \sys{} Architecture}
+\label{sec:architecture}
+
+\sys{} is a local-first knowledge compilation system organized around a single invariant: \emph{plain files on disk (\texttt{raw/docs/}, \texttt{wiki/}) are the source of truth, and every database index is a reproducible derived view}. \autoref{fig:arch-ladder} illustrates the three-stage pipeline: (1)~lineage-scoped multi-view indexing, (2)~two-phase multimodal compilation with selective visual re-inspection, and (3)~online zero-LLM Preflight paired with complementary shell and MCP tools.
+
+\subsection{Lineage-Scoped Multi-View Knowledge Model}
+\label{sec:arch-model}
+
+Every ingestion unit (a raw document, an LLM extraction pass, a generated wiki page, or an entity merge) is recorded as a \textbf{scope} $s \in \mathcal{S}$ applied atomically in a single PostgreSQL transaction (\texttt{applyScope}) and removable as a unit (\texttt{disposeScope}). Entities, relations, and claims are stored as content-addressed shared rows backed by per-scope \texttt{evidence} rows; whenever a scope is added, updated, or deleted, a deterministic reducer (\texttt{foldTouched}) recomputes affected rows solely from remaining live evidence. This guarantees incremental updates without orphan triples or stale provenance. Over the same corpus $\mathcal{D}$, \sys{} maintains four synchronized views in PostgreSQL+pgvector:
+
+\paragraph{1. Hybrid and Structure-Augmented Graph (SAG) Chunks}
+Documents are segmented into 1,200-character chunks (150-character overlap), indexed by both PostgreSQL full-text keyword search and 1,024-dimensional dense embeddings (\texttt{bge-m3}~\cite{chen2024bgem3}). Given a query $q$, direct retrieval combines keyword, dense vector, and graph signals via Reciprocal Rank Fusion~\cite{cormack2009rrf}:
+\begin{equation}
+  \text{RRF}(c, q) = \sum_{m \in \{\text{vec},\,\text{kw},\,\text{graph}\}} \frac{w_m}{k_0 + r_m(c, q)} + b_{\text{heat}}(c),
+  \label{eq:rrf}
+\end{equation}
+with $k_0 = 60$, $(w_{\text{vec}}, w_{\text{kw}}, w_{\text{graph}}) = (1.0, 1.0, 0.2)$, and a bounded recency/heat boost $b_{\text{heat}}(c) \le 0.05$. To bridge lexical gaps in multi-hop queries without invoking an LLM at query time, \textbf{SAG search} expands the top $K_s=12$ seed chunks through a two-hop chunk $\rightarrow$ entity $\rightarrow$ chunk walk over \texttt{entity\_mentions} (frontier 24 entities, 12 chunks/entity, candidate pool 120), reserving half the top slots for direct hits while elevating chunks corroborated by both routes.
+
+\paragraph{2. Temporally Versioned Claims, Supersession, and Timeline Folding}
+LLM extraction processes documents in content-defined segments (12,000 characters, cached per segment hash in \texttt{.sidecar/\allowbreak<key>/\allowbreak tier1.json}; short documents are batched up to 8 per call). Each extracted claim is stored as a typed tuple:
+\begin{equation}
+  \gamma = (\text{subj}, \text{attr}, v_{\text{num}}, v_{\text{txt}}, u, \text{basis}, \text{quote}, t_{\text{valid}}, t_{\text{eff}}, d_{\text{src}}),
+\end{equation}
+capturing subject entity, canonical attribute, structured numeric/text value and unit, accounting/reporting \texttt{basis}, bounded verbatim \texttt{quote}, validity interval, effective date, and source document path. Duplicate claims are linked non-destructively via \texttt{canonical\_id}. Within each claim \emph{series} (matching subject, canonical attribute, object, and kind), deterministic post-extraction supersession marks the newest effective reading as \texttt{current} and links older readings via \texttt{superseded\_by}; same-day conflicting readings do not supersede one another and instead surface in \texttt{wiki/disagreements/}. For longitudinal queries (\texttt{knode\_claims} with \texttt{order="timeline"}), \emph{ISO-week timeline folding} merges unchanged consecutive weekly restatements into a single entry with repeat counts while preserving every state transition (raised, modified, reassigned, closed).
+
+\paragraph{3. Normalized Table Facts and Read-Only SQL Views}
+Tabular metrics (e.g., quarterly subsidiary revenues, transposed financial statements, lab panels) are extracted into normalized rows in \texttt{table\_facts} alongside catalog views \texttt{v\_claims}, \texttt{v\_table\_facts}, \texttt{v\_relations}, and \texttt{v\_entities}. Agents can run batch aggregations, top-$N$ rankings, and cross-entity joins in a single tool call via \texttt{knode\_query}, which lexes every statement through \texttt{assertReadOnlySql} and executes it under a per-schema read-only database role inside a rolled-back \texttt{READ ONLY} transaction.
+
+\paragraph{4. Deterministic Generated Wiki}
+After extraction, model-free generators render source summaries (\texttt{wiki/sources/}), entity pages (\texttt{wiki/entities/}, opening with a compact \texttt{Current picture} digest, explicit \texttt{[basis: ...]} tags, and verbatim quotes), community summaries (\texttt{wiki/communities/}), timelines, and ranked conflict/escalation digests (\texttt{wiki/escalations.md}). Every generated statement preserves exact links to \texttt{raw/docs/} paths so agents can verify primary text directly.
+
+\subsection{Two-Phase Multimodal Knowledge Compilation}
+\label{sec:arch-mm}
+
+Real-world corpora interleave Markdown reports, embedded flowcharts/charts, opaque standalone scans (\texttt{IMG\_*.png}), and multi-hundred-page PDFs combining native text with embedded figures. Standard pipelines either skip Vision whenever a PDF page has extractable text (losing charts and diagrams) or render every page as an image (losing exact textual precision and inflating cost). \sys{} resolves this with four coordinated mechanisms:
+
+\begin{enumerate}
+    \item \textbf{Operator-Guided Mixed-Page PDF Fusion.} For every PDF page, \sys{} inspects the \texttt{pdf.js} operator stream (\texttt{page.getOperatorList()}) to detect embedded raster image operations and vector drawing density ($\ge 24$ drawing primitives). Pure-text pages use exact \texttt{pdf.js} text extraction; scanned pages ($\text{textLength} < 20$) use full Vision transcription; \emph{mixed text+visual pages} retain the exact native text layer and append a targeted \texttt{\#\#\# Visual Content} Vision supplement prompted to transcribe only figures, charts, diagrams, or visual tables—returning \texttt{NONE} on decorative-only pages (logos, headers) so zero clutter is injected.
+    \item \textbf{Type-Adaptive Structured Visual Transcription \& EXIF Parsing.} Visual assets are transcribed using a structured protocol tailored to visual type: flowcharts and architecture diagrams emit both a Mermaid graph and an explicit \texttt{\#\#\# Nodes \& Directed Edges} table (preserving arrow direction and branch conditions); forms, medical/datacenter scans, and charts emit normalized Markdown tables; chat screenshots emit chronological sender/timestamp lines. A dependency-free binary EXIF parser reads JPEG/TIFF \texttt{DateTimeOriginal}, \texttt{CreateDate}, \texttt{Make}, and \texttt{Model} tags directly into Markdown frontmatter so photo capture dates participate in temporal claim ordering.
+    \item \textbf{Two-Phase Host-Context Sidecar Linking.} Standalone image transcription often misses who or what an embedded chart refers to. During ingestion (\texttt{prepareDocs}), Phase~1 scans parent Markdown documents for image references (\texttt{![]()}, \texttt{![[]]}, \texttt{<img>}), extracting host title, document date, nearest heading, and a $\pm 300$-character context window, and injects this \texttt{hostContext} into image conversion (versioned in the sidecar cache key via \texttt{ctx:<sha12>} without breaking legacy keys for standalone images). Phase~2 then hashes text documents—detecting sidecar changes—and inlines concise visual summaries beneath embedded image links during \texttt{readSource}.
+    \item \textbf{Selective On-Demand Visual Re-Inspection.} While offline sidecars resolve the vast majority of visual queries at text speed, queries involving fine-grained chart ticks, subtle layout cues, or redactions can invoke \texttt{knode\_\allowbreak inspect\_\allowbreak image(path, question, page?, pages?)} over an original image or 1–3 rendered PDF pages. Both the visual-inspection system prompt and the shared multimodal agent guide enforce strict premise consistency: if the requested entity, metric, or chart type is absent or redacted, the tool must prefix its output with \texttt{PREMISE NOT MET:} and the agent must abstain at the start of \texttt{Final answer:} rather than substituting an adjacent item.
+\end{enumerate}
+
+\subsection{Zero-LLM Preflight and Shell+MCP Co-Execution}
+\label{sec:arch-preflight}
+
+Even with rich MCP tools, an agent dropped into a 4,000-document corpus spends its first 2–4 turns on blind orientation (\texttt{ls}, exploratory \texttt{rg}, or \texttt{cat wiki/index.md}). \sys{} eliminates this orientation tax via a \textbf{Zero-LLM Preflight Knowledge Map} (\autoref{alg:preflight}) executed once before Turn~1 using purely local database and vector operations (0 LLM calls, typically 100–300\,ms).
+
+\begin{algorithm}[t]
+\caption{Zero-LLM Preflight \& Hybrid Agent Loop}
+\label{alg:preflight}
+\KwIn{Corpus workspace $W$, PG+pgvector store $\mathcal{G}$, query $q$, command budget $B$}
+\KwOut{Cited answer $\hat{a}$ with \texttt{Final answer:} line}
+$f \leftarrow \textsc{ResolveScopeFilter}(\mathcal{G}, q)$;\;
+$r \leftarrow \textsc{ClassifyQuestion}(q)$;\;
+$\mathbf{v}_q \leftarrow \textsc{Embed}(q)$ \tcp*{single \texttt{bge-m3} call}
+\tcp{Parallel local lookups (0 LLM calls)}
+$(E, H) \leftarrow \textsc{MatchEntities}(\mathcal{G}, q, f) \parallel \textsc{Search}_{\text{SAG}}(\mathcal{G}, q, \mathbf{v}_q, f)$\;
+\lIf{$|E| < 3$}{$E \leftarrow E \cup \textsc{SemanticEntityFallback}(\mathcal{G}, \mathbf{v}_q)$}
+$(N, C, T, G, P_{\text{walk}}) \leftarrow \textsc{GraphNeighborhood}(E) \parallel \textsc{TopClaims}(E, q) \parallel \textsc{TableFacts}(E, H, q) \parallel \textsc{CommunityDigests}(E, q) \parallel \textsc{RelationWalk}_{\le 4}(E, q)$\;
+$M \leftarrow \textsc{FormatPreflightMap}(E, N, P_{\text{walk}}, G, H, T, C)$\;
+\tcp{Online read-only agent loop (capped at $B$ tool/shell steps)}
+Inject $M$ before $q$ into read-only agent with shell (\texttt{rg}/\texttt{sed}) and typed MCP tools ($\mathcal{T}_{\text{knode}}$)\;
+\For{$t = 1 \dots B$}{
+  Agent emits shell command or MCP call $u_t \in \text{Shell} \cup \mathcal{T}_{\text{knode}}$\;
+  \lIf{agent emits final response}{\Return $\hat{a}$}
+}
+\Return $\textsc{ClosingTurn}(\text{history})$ \tcp*{tool-free forced synthesis}
+\end{algorithm}
+
+Crucially, \sys{} intentionally \emph{omits} shell-redundant MCP tools (\texttt{knode\_grep}, \texttt{knode\_ls}, and on text-only corpora \texttt{knode\_read}) from Arm~D's MCP surface: exact lexical matching and primary-source reading run natively in the shell (\texttt{rg}, \texttt{sed -n}, \texttt{cat}), reserving every MCP call for operations \texttt{grep} cannot perform—semantic/SAG retrieval (\texttt{knode\_search}), multi-hop graph traversal (\texttt{knode\_graph\_search}), temporal claim timelines (\texttt{knode\_claims}), read-only SQL aggregation (\texttt{knode\_query}), normalized table lookup (\texttt{knode\_table}), entity/context resolution (\texttt{knode\_resolve}, \texttt{knode\_survey}), and—when visual assets exist—sidecar slicing (\texttt{knode\_read}) and live visual verification (\texttt{knode\_inspect\_image}).

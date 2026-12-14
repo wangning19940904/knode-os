@@ -1,0 +1,66 @@
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    font=\sffamily\footnotesize,
+    box/.style={draw=black!75, rounded corners=3pt, align=center, inner sep=4.5pt, line width=0.6pt},
+    ingest/.style={box, fill=blue!7},
+    store/.style={box, fill=teal!9},
+    online/.style={box, fill=orange!9},
+    ladder/.style={box, fill=purple!7, align=left},
+    arr/.style={-{Latex[length=2.2mm,width=1.6mm]}, line width=0.7pt, draw=black!75}
+]
+
+% Column 1: Offline Compilation
+\node[ingest, text width=3.55cm] (src) {\textbf{Raw Corpus} (\texttt{raw/docs/})\\Markdown, HTML, Long PDFs,\\Images, Scans, Chat Logs};
+\node[ingest, text width=3.55cm, below=0.45cm of src] (mm) {\textbf{Two-Phase Multimodal Ingest}\\1) Host-context scan + EXIF\\2) PDF operator visual fusion\\3) Typed Mermaid/table sidecars};
+\node[ingest, text width=3.55cm, below=0.45cm of mm] (ext) {\textbf{Scoped LLM Extraction}\\Segments (12k chars), entities,\\relations, temporal claims,\\table facts, community summaries};
+
+% Column 2: Multi-View Store
+\node[store, text width=3.9cm, right=1.05cm of src, yshift=-0.1cm] (pg) {\textbf{Lineage-Scoped PG + pgvector}\\{\scriptsize \texttt{applyScope} / \texttt{disposeScope} / \texttt{foldTouched}}\\[2pt]
+$\bullet$ Chunks (1.2k) + \texttt{bge-m3} + SAG graph\\
+$\bullet$ Temporal claims + supersession\\
+$\bullet$ Normalized \texttt{v\_table\_facts} / \texttt{v\_claims}\\
+$\bullet$ Deterministic \texttt{wiki/} (OKF / Obsidian)};
+
+\node[online, text width=3.9cm, below=0.55cm of pg] (preflight) {\textbf{Zero-LLM Preflight Map}\\{\scriptsize (0 LLM calls, $\sim$100–300\,ms before Turn 1)}\\[2pt]
+Entity/alias match + SAG + 2–4 hop\\
+graph bridges + community digests\\
++ matched claims \& table facts};
+
+% Column 3: Online Agentic Execution
+\node[online, text width=3.75cm, right=1.05cm of pg, yshift=0.15cm] (agent) {\textbf{Read-Only Coding Agent}\\{\scriptsize Same harness, budget $B$, closing turn}\\[2pt]
+\textbf{Shell:} \texttt{rg}, \texttt{sed}, \texttt{head}, \texttt{cat}\\
+\textbf{MCP:} \texttt{search}, \texttt{graph\_search},\\
+\texttt{claims}, \texttt{query} (SQL), \texttt{table},\\
+\texttt{read}, \texttt{inspect\_image} (on-demand)};
+
+% Column 4: Controlled 4-Arm Ladder
+\node[ladder, text width=3.95cm, below=0.48cm of agent] (arms) {\textbf{Controlled 4-Arm Ladder}\\[-1pt]
+\textbf{A} \texttt{agent-grep}: raw shell only\\
+\textbf{B} \texttt{agent-rag}: A + hybrid chunk search\\
+\textbf{C} \texttt{wiki-sources}: A + compiled \texttt{wiki/}\\
+\textbf{D} \texttt{knode-full}: C + Preflight + MCP};
+
+% Arrows
+\draw[arr] (src) -- (mm);
+\draw[arr] (mm) -- (ext);
+\draw[arr] (ext.east) -- ++(0.42,0) |- ([yshift=-0.25cm]pg.west);
+\draw[arr] (mm.east) -- ++(0.24,0) |- ([yshift=0.25cm]pg.west);
+\draw[arr] (pg) -- (preflight);
+\draw[arr] (preflight.east) -- ++(0.35,0) |- ([yshift=-0.35cm]agent.west);
+\draw[arr] (pg.east) -- node[above, font=\sffamily\scriptsize]{MCP} ([yshift=0.1cm]agent.west);
+\draw[arr] (agent) -- (arms);
+
+% Grouping backgrounds
+\begin{scope}[on background layer]
+  \node[draw=blue!45, dashed, rounded corners=4pt, fit=(src)(mm)(ext), inner sep=5pt, label={[blue!70!black, font=\sffamily\scriptsize\bfseries]above:Offline Compilation}] {};
+  \node[draw=teal!55, dashed, rounded corners=4pt, fit=(pg)(preflight), inner sep=5pt, label={[teal!70!black, font=\sffamily\scriptsize\bfseries]above:Compiled Views \& Preflight}] {};
+  \node[draw=orange!65, dashed, rounded corners=4pt, fit=(agent)(arms), inner sep=5pt, label={[orange!75!black, font=\sffamily\scriptsize\bfseries]above:Online Verification \& Ladder}] {};
+\end{scope}
+
+\end{tikzpicture}%
+}
+\caption{Overview of \sys{} and our controlled four-arm evaluation ladder. Heterogeneous text, images, and PDFs are compiled offline via a two-phase multimodal pipeline into a lineage-scoped PostgreSQL+pgvector multi-view store. At query time, a zero-LLM Preflight Knowledge Map seeds the agent before Turn~1, pairing read-only shell verification with typed MCP graph/claim/SQL/vision tools.}
+\label{fig:arch-ladder}
+\end{figure*}

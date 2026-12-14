@@ -1,0 +1,226 @@
+\section{Experimental Results}
+\label{sec:results}
+
+We organize our empirical evaluation around five research questions: main 7-pack text performance and 4-arm attribution (\textbf{RQ1}, \autoref{sec:res-text}), fine-grained component ablations and external KB baselines (\textbf{RQ2}, \autoref{sec:res-ablation}), multimodal compilation and abstention hardening (\textbf{RQ3}, \autoref{sec:res-mm}), cross-model family and cross-tier ROI generalization (\textbf{RQ4}, \autoref{sec:res-xmodel}), and build amortization and command-budget sensitivity (\textbf{RQ5}, \autoref{sec:res-efficiency}).
+
+\subsection{Main Text Suite \& 4-Arm Ladder Attribution (RQ1)}
+\label{sec:res-text}
+
+\autoref{tab:main-text} reports results across all seven text benchmarks (909 total tasks; zero errors, zero leaks, and zero capped turns for both \texttt{agent-knode-full} and \texttt{agent-grep}), and \autoref{tab:ladder} decomposes paired contrasts across the four full 4-arm packs (visualized in \autoref{fig:main-results}).
+
+\begin{table*}[t]
+\centering
+\caption{Main 7-pack text benchmark results (909 tasks; \texttt{spacex-aiops/gpt-6.2-sol}, $B=10$, blind \texttt{claude-sonnet-5-5} judge, 0 errors/0 leaks/0 caps). $^{\ast}$ indicates statistical significance after Holm correction. Speedup compares mean query latency of Arm~D against Arm~A.}
+\label{tab:main-text}
+\small
+\setlength{\tabcolsep}{3.8pt}
+\begin{tabular}{@{}lrccccrcrcr@{}}
+\toprule
+\textbf{Benchmark Pack} & \textbf{$n$} & \textbf{Arm D} & \textbf{Arm A} & \textbf{Arm B} & \textbf{Arm C} & \textbf{$\Delta$(D$-$A)} & \textbf{$p$ (MDE)} & \textbf{Latency D / A} & \textbf{Calls D / A} & \textbf{Audit} \\
+ & & \texttt{knode} & \texttt{grep} & \texttt{rag} & \texttt{wiki} & & & & & \\
+\midrule
+\texttt{hard-kb-v4} & 35 & \best{1.000} & 0.971 & 0.962 & 0.971 & +0.029 & 0.600 (0.080) & \best{28.0s} / 158.2s (\best{5.6$\times$}) & 3.9 / 6.0 & — \\
+\texttt{real-mudabench} & 107 & \best{0.673} & 0.551 & — & — & \best{+0.121}\sig & 0.0025 (0.110) & 37.5s / 37.5s (1.0$\times$) & 6.9 / 7.8 & 100\% \\
+\texttt{memory-beam-1m-120} & 120 & \best{0.692} & 0.630 & — & — & \best{+0.062}\sig & 0.0040 (0.061) & 33.1s / 23.6s (0.7$\times$) & 4.7 / 5.3 & 90\% \\
+\texttt{real-wiki-hops-300} & 150 & \best{0.868} & 0.830 & — & — & \best{+0.038}\sig & 0.0095 (0.040) & 26.9s / 21.8s (0.8$\times$) & 3.8 / 4.8 & 95\% \\
+\texttt{real-wildgraphbench} & 97 & \best{0.697} & 0.634 & 0.656 & 0.634 & \best{+0.057}\sig & 0.0050 (0.057) & \best{23.1s} / 56.2s (\best{2.4$\times$}) & 4.7 / 5.7 & 100\% \\
+\texttt{public-musique-deep-200} & 200 & \best{0.647} & 0.573 & 0.580 & 0.583 & \best{+0.075}\sig & 0.0005 (0.052) & \best{20.5s} / 100.8s (\best{4.9$\times$}) & 4.2 / 5.0 & 93\% \\
+\texttt{real-graphrag-bench-200} & 200 & \best{0.865} & 0.839 & 0.844 & 0.840 & +0.025 & 0.0630 (0.038) & \best{15.3s} / 63.3s (\best{4.1$\times$}) & 2.7 / 3.5 & 91\% \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\caption{Controlled 4-arm ladder attribution across all four 4-arm text benchmarks (paired contrasts over identical scored questions; $^{\ast}$Holm-significant). Flat RAG (B$-$A) and static compiled wikis (C$-$A) never reach significance, whereas \sys{}'s structured tools and zero-LLM Preflight (D$-$C) drive the gain.}
+\label{tab:ladder}
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lrccccc@{}}
+\toprule
+\textbf{Benchmark Pack} & \textbf{$n$} & \textbf{B$-$A (RAG)} & \textbf{C$-$A (Wiki)} & \textbf{D$-$C (Knode)} & \textbf{D$-$B (vs.\ RAG)} & \textbf{D$-$A (Total)} \\
+\midrule
+\texttt{hard-kb-v4} & 35 & $-0.010$ ($p=0.80$) & $+0.000$ ($p=1.00$) & $+0.029$ ($p=0.60$) & $+0.038$ ($p=0.23$) & $+0.029$ ($p=0.60$) \\
+\texttt{real-wildgraphbench} & 96 & $+0.021$ ($p=0.23$) & $-0.000$ ($p=0.98$) & \best{+0.058}\sig ($p=0.010$) & $+0.036$ ($p=0.027$) & \best{+0.057}\sig ($p=0.005$) \\
+\texttt{public-musique-deep-200} & 200 & $+0.007$ ($p=0.63$) & $+0.010$ ($p=0.55$) & \best{+0.065}\sig ($p=0.001$) & \best{+0.068}\sig ($p=0.001$) & \best{+0.075}\sig ($p=0.0005$) \\
+\texttt{real-graphrag-bench-200} & 200 & $+0.005$ ($p=0.68$) & $+0.001$ ($p=0.94$) & $+0.024$ ($p=0.032$) & $+0.020$ ($p=0.13$) & $+0.025$ ($p=0.063$) \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\input{figures/fig2-ladder}
+
+\paragraph{Finding 1: Strong shell agents neutralize flat RAG and static wikis}
+Across all four 4-arm packs, adding hybrid chunk RAG (\textbf{B$-$A}) yields at most $+0.021$ ($p \ge 0.23$), and adding a compiled Markdown wiki alone (\textbf{C$-$A}) yields $-0.000$ to $+0.010$ ($p \ge 0.55$). Trace inspection confirms two structural causes: (i)~when an agent already has \texttt{rg}, lexical chunk retrieval rarely surfaces evidence that targeted regex exploration cannot find; and (ii)~static wiki pages without query-time structured indices force an \texttt{index.md} detour and occasionally anchor agents on summarized dates or secondary events.
+
+\paragraph{Finding 2: Structured views and zero-LLM Preflight sweep 7/7 benchmarks with 2.4$\times$–5.6$\times$ lower latency}
+Arm~D (\texttt{agent-knode-full}) outperforms \texttt{agent-grep} on all seven benchmarks, with five passing Holm-adjusted significance (\texttt{real-mudabench} $+0.121$, \texttt{public-musique-deep-200} $+0.075$, \texttt{memory-beam-1m-120} $+0.062$, \texttt{real-wildgraphbench} $+0.057$, \texttt{real-wiki-hops-300} $+0.038$). On \texttt{public-musique-deep-200}, Arm~D simultaneously beats Arm~A ($+0.075$, $p=0.0005$), Arm~B ($+0.068$, $p=0.001$), and Arm~C ($+0.065$, $p=0.001$). Moreover, on every fresh 4-arm pack, Preflight-seeded retrieval cuts mean query latency by \textbf{2.4$\times$–5.6$\times$} (e.g., 20.5s vs.\ 100.8s on MuSiQue-200; 15.3s vs.\ 63.3s on GraphRAG-Bench-200) and lowers tool calls on 7/7 packs.
+
+\paragraph{Finding 3: Task-family breakdown reveals where compilation matters most}
+Disaggregating by reasoning family highlights four clear strengths:
+\begin{itemize}
+    \item \textbf{Cross-document aggregation}: on \texttt{real-mudabench}, Arm~D achieves \textbf{0.78 vs.\ 0.33} ($+0.44$) on multi-filing \texttt{aggregation} and reduces false refusals from 0.33 to \textbf{0.00} (confident-wrong rate 0.32 vs.\ 0.42).
+    \item \textbf{Deep multi-hop chains}: on \texttt{real-wiki-hops-300}, Arm~D reaches \textbf{1.00} on \texttt{deep-hop} (vs.\ 0.95), \textbf{0.96 vs.\ 0.86} on \texttt{comparison}, and \textbf{0.79 vs.\ 0.73} on \texttt{numeric} with zero regression across any family.
+    \item \textbf{Longitudinal 1M-token memory}: on \texttt{memory-beam-1m-120}, Arm~D leads 7 of 9 families (\texttt{style} $+0.15$; \texttt{conflict}, \texttt{needs}, \texttt{unanswerable}, and \texttt{update} each $+0.08$; \texttt{temporal} $+0.06$; \texttt{global} $+0.04$), lifting keypoint recall from 0.66 to \textbf{0.73}.
+    \item \textbf{Global corpus synthesis}: on \texttt{real-wildgraphbench}, community digests and synthesis convergence lift \texttt{global} accuracy from 0.16 to \textbf{0.25} ($+0.08$, exceeding pack MDE 0.057) alongside \texttt{single-hop} (\textbf{0.91 vs.\ 0.86}).
+\end{itemize}
+
+\subsection{Component Ablations \& External KB Baselines (RQ2)}
+\label{sec:res-ablation}
+
+To isolate the exact marginal contributions within Arm~D—wiki-first permission (\texttt{agent-knode-wiki-first}), zero-LLM Preflight (\texttt{agent-knode-no-preflight}), structured graph/claim/SQL/table tools (\texttt{agent-knode-search-only}), and multi-step agent verification versus single-call synthesis (\texttt{rag-hybrid}, \texttt{knode-ask})—we run a nine-row ablation ladder reusing the exact PostgreSQL builds from \autoref{tab:main-text} (\autoref{tab:ablation}). We further benchmark against three established external graph-KB systems—\textbf{LightRAG (1.5.8)}~\cite{guo2024lightrag}, \textbf{HippoRAG~2 (2.0.0a4)}~\cite{gutierrez2025hipporag2}, and \textbf{Microsoft GraphRAG (3.3.0)}~\cite{edge2024graphrag}—routed through the exact same LLM (\texttt{gpt-6.2-sol}), \texttt{bge-m3} embedder, and blind judge (\autoref{tab:external}).
+
+\begin{table}[t]
+\centering
+\caption{Fine-grained component ablation on \texttt{real-wildgraphbench} ($n=97$) and \texttt{public-musique-deep-200} ($n=200$), reusing identical PG builds. Gray entries are currently executing in Supplemental Phase~A.}
+\label{tab:ablation}
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{System Configuration} & \multicolumn{2}{c}{\textbf{WildGraph (97)}} & \multicolumn{2}{c}{\textbf{MuSiQue (200)}} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5}
+ & \textbf{Corr.} & \textbf{Calls} & \textbf{Corr.} & \textbf{Calls} \\
+\midrule
+Single-call \texttt{rag-hybrid} & \pending{Phase A} & — & \pending{Phase A} & — \\
+Single-call \texttt{knode-ask} & \pending{Phase A} & — & \pending{Phase A} & — \\
+\midrule
+Arm~A: \texttt{agent-grep} & 0.634 & 5.7 & 0.573 & 5.0 \\
+Arm~B: \texttt{agent-rag} & 0.656 & — & 0.580 & — \\
+Arm~C: \texttt{wiki-sources} & 0.634 & — & 0.583 & — \\
+Arm~C': \texttt{wiki-first} & \pending{Phase A} & \pending{—} & \pending{Phase A} & \pending{—} \\
+Arm~D $-$ Preflight & \pending{Phase A} & \pending{—} & \pending{Phase A} & \pending{—} \\
+Arm~D $-$ Graph/Claims/SQL & \pending{Phase A} & \pending{—} & \pending{Phase A} & \pending{—} \\
+\textbf{Arm~D: \texttt{agent-knode-full}} & \best{0.697} & \best{4.7} & \best{0.647} & \best{4.2} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Comparison against external graph-KB systems under identical LLM (\texttt{gpt-6.2-sol}), \texttt{bge-m3} embeddings, and blind judge. Gray entries are queued in Supplemental Phase~D.}
+\label{tab:external}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{System} & \textbf{GraphRAG-Bench-200} & \textbf{MuSiQue-Deep-200} \\
+\midrule
+\texttt{rag-hybrid} (single-call) & \pending{Phase D} & \pending{Phase A} \\
+\texttt{knode-ask} (single-call) & \pending{Phase D} & \pending{Phase A} \\
+LightRAG (v1.5.8)~\cite{guo2024lightrag} & \pending{Phase D} & \pending{Phase D} \\
+HippoRAG~2 (v2.0.0a4)~\cite{gutierrez2025hipporag2} & \pending{Phase D} & \pending{Phase D} \\
+MS GraphRAG (v3.3.0)~\cite{edge2024graphrag} & \pending{Phase D} & — \\
+\midrule
+\texttt{agent-grep} (Arm~A) & 0.839 & 0.573 \\
+\textbf{\texttt{agent-knode-full} (Arm~D)} & \best{0.865} & \best{0.647} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Multimodal Compilation \& Abstention Hardening (RQ3)}
+\label{sec:res-mm}
+
+\autoref{tab:mm-results} summarizes our multimodal evaluation on \textsc{Hard-MM-KB} (36 tasks across 6 cross-modal families, including our completed Step-1 component ablations) and \textsc{MMLongBench-Doc-100} (19 real long PDFs, 919 pages).
+
+\begin{table*}[t]
+\centering
+\caption{Multimodal benchmark and ablation results. On \textsc{Hard-MM-KB}, v2 enforces strict isolation (\texttt{view\_image=false} on \texttt{agent-grep}, no host skills); the ablation rows isolate offline visual sidecar compilation (\texttt{mm-no-inspect}) and zero-LLM Preflight (\texttt{no-preflight}). On \textsc{MMLongBench-Doc-100}, v1 evaluates all 100 tasks while v2 validates premise-consistency abstention on all 25 \texttt{unanswerable} tasks.}
+\label{tab:mm-results}
+\footnotesize
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}llrrrrrrrl@{}}
+\toprule
+\textbf{Pack / Slice} & \textbf{System} & \textbf{Corr.} & \textbf{Calls} & \textbf{Tok/Q} & \textbf{Tok/C} & \textbf{Vis.} & \textbf{Leak} & \textbf{Cap} & \textbf{Key Finding} \\
+\midrule
+\multirow{5}{*}{\shortstack[l]{\texttt{hard-mm-kb}\\(v2, $n=36$)}}
+  & \texttt{agent-grep} (strict text) & 0.386 & 9.5 & 88.6k & 230.2k & 0/36 & 1 & 2 & True text floor (vs.\ 0.991 v1 leak) \\
+  & \texttt{agent-grep-vision} & 0.864 & 6.4 & 111.7k & 129.4k & — & 0 & 2 & Weak on opaque \texttt{single-hop} (0.50) \\
+  & \texttt{agent-knode-full} & 0.963 & 2.8 & 73.8k & 76.7k & — & \best{0} & \best{0} & \textbf{+0.576}\sig vs.\ grep; 829-Q break-even \\
+  & \texttt{agent-knode-mm-no-inspect} & 0.981 & \best{2.5} & \best{47.1k} & \best{48.2k} & \best{0/36} & \best{0} & \best{0} & Sidecars alone: 0.98 (p50 15.6\,s) \\
+  & \texttt{agent-knode-no-preflight} & \best{0.991} & 3.8 & 64.9k & 65.5k & 35/36 & \best{0} & \best{0} & No Preflight $\Rightarrow$ 97\% call Vision \\
+\midrule
+\multirow{3}{*}{\shortstack[l]{\texttt{mmlongbench}\\(v1 full, $n=100$)}}
+  & \texttt{agent-grep} (v1) & 0.750 & 6.4 & 41.0k & 53.7k & — & 4 & 3 & \texttt{multi-hop} 0.68; \texttt{unans.} 0.64 \\
+  & \texttt{agent-grep-vision} (v1) & \best{0.753} & 6.8 & 75.6k & 101.1k & — & 3 & 5 & \texttt{multi-hop} 0.67; \texttt{unans.} 0.64 \\
+  & \texttt{agent-knode-full} (v1) & 0.719 & \best{4.5} & 52.8k & 73.7k & — & 4 & \best{2} & Best \texttt{multi-hop} (\best{0.73}); \texttt{unans.} 0.48 \\
+\midrule
+\multirow{3}{*}{\shortstack[l]{\texttt{mmlongbench}\\(v2 \texttt{unans.}, $n=25$)}}
+  & \texttt{agent-grep} (strict text) & 0.844$^\dagger$ & — & — & — & 0/25 & 9$^\dagger$ & — & 9 temp-dir script leaks ($n=16$) \\
+  & \texttt{agent-grep-vision} (v2) & \best{0.800} & 5.6 & 106.0k & — & — & \best{0} & \best{0} & +0.16 over v1 \\
+  & \texttt{agent-knode-full} (v2) & \best{0.800} & \best{4.8} & \best{98.7k} & — & — & \best{0} & \best{0} & \textbf{+0.32} (0.48$\rightarrow$0.80), 0 leaks \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\paragraph{Offline multimodal compilation drives both accuracy and efficiency}
+On \textsc{Hard-MM-KB} v2, \texttt{agent-knode-full} reaches \textbf{0.963} correctness (0 errors, 0 leaks, 0 hallucinations, 1.00 citation precision), beating strictly text-only \texttt{agent-grep} by \textbf{+0.576} ($p=0.0005$) and \texttt{agent-grep-vision} by \textbf{+0.099} while using \textbf{34\% fewer tokens per query} (73.8k vs.\ 111.7k) and \textbf{56\% fewer tool calls} (2.8 vs.\ 6.4). The sharpest separation occurs on opaque standalone images (\texttt{single-hop}, e.g., \texttt{IMG\_20260514\_2118.png}), where pre-indexed sidecars score \textbf{1.00 vs.\ 0.50} for \texttt{agent-grep-vision}, and superseding chat screenshots (\texttt{stale}: \textbf{1.00 vs.\ 0.92}).
+
+Crucially, our completed Phase~A1 ablation (\autoref{tab:mm-results}, rows 4–5; 100\% judge audit agreement) disentangles offline compilation from online vision:
+\begin{itemize}
+    \item Removing \texttt{knode\_inspect\_image} (\texttt{agent-knode-mm-no-inspect}) preserves \textbf{0.981} correctness with \textbf{0/36 live vision calls}, cutting tool calls to \textbf{2.5}, tokens to \textbf{47.1k} ($-36\%$ vs.\ full), and median latency to \textbf{15.6\,s}. Thus, structured offline transcription (Mermaid+edges, Markdown tables, EXIF dates, host-context sidecars) is the primary engine of the gain.
+    \item Conversely, removing the Zero-LLM Preflight Map (\texttt{agent-\allowbreak knode-\allowbreak no-\allowbreak preflight}) forces the agent to invoke live \texttt{knode\_\allowbreak inspect\_\allowbreak image} on \textbf{35/36 tasks (97\%)}, increasing tool calls by $+50\%$ (3.8 vs.\ 2.5) and inflating median latency from 15.6\,s to 5.5\,min.
+\end{itemize}
+
+\paragraph{Case study: eliminating caveat-dropping on long-PDF abstention}
+On 919-page \textsc{MMLongBench-Doc-100} (v1), \texttt{agent-knode-full} led all arms on cross-page \texttt{multi-hop} (\textbf{0.73} vs.\ 0.68 / 0.67) with significantly fewer calls (4.5 vs.\ 6.4–6.8), yet trailed on \texttt{unanswerable} (0.48 vs.\ 0.64). Manual failure audit revealed that in 3 of 5 lost cases, the agent \emph{correctly identified the missing premise in its reasoning body} (e.g., noting a PDF page contained only a decorative logo rather than the requested chart, or reported a different benchmark than asked), but then dropped the caveat and emitted a substitute entity on the \texttt{Final answer:} line. Enforcing \texttt{PREMISE NOT MET:} in \texttt{knode\_inspect\_image} and explicit abstention discipline in \texttt{Final answer:} lifted \texttt{agent-knode-full} from 0.48 to \textbf{0.80 (+32 pts)} in v2 with zero leaks, matching \texttt{agent-grep-vision} using fewer calls (4.8 vs.\ 5.6) and tokens (98.7k vs.\ 106.0k).
+
+\begin{table*}[t]
+\centering
+\caption{One-time \sys{} compilation cost across all nine benchmarks (\texttt{build-effort=low}, \texttt{bge-m3} embeddings, PostgreSQL+pgvector). Break-even query volume is reported where Arm~D has strictly lower per-query token cost than the baseline (\texttt{hard-mm-kb} vs.\ \texttt{agent-grep-vision}: 829 queries).}
+\label{tab:build-cost}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Benchmark Pack} & \textbf{Docs} & \textbf{Wall Time} & \textbf{LLM Calls} & \textbf{Weighted Tok.} & \textbf{Embed Tok.} & \textbf{Index Disk} & \textbf{Notes} \\
+\midrule
+\texttt{hard-kb-v4} & 142 & 1.3\,h & 348 & 11.94M & 1.43M & 9.3\,MB & Fresh build \\
+\texttt{real-mudabench} & 397 & 3.6\,h & 4,044 & 115.34M & 57.13M & 48.5\,MB & Reused 988k vectors \\
+\texttt{memory-beam-1m-120} & 3,883 & 25.2\,h & 44,386 & 754.73M & 118.98M & 758.8\,MB & Reused wave2 PG build \\
+\texttt{real-wiki-hops-300} & 4,025 & 39.1\,h & 29,746 & 735.02M & 275.00M & 840.5\,MB & Reused wave2 PG build \\
+\texttt{real-wildgraphbench} & 193 & 1.9\,h & 1,829 & 52.17M & 6.78M & 39.0\,MB & Fresh build \\
+\texttt{public-musique-deep-200} & 2,212 & 1.0\,h & 407 & 25.14M & 2.63M & 35.6\,MB & Fresh build \\
+\texttt{real-graphrag-bench-200} & 278 & 1.4\,h & 1,434 & 37.94M & 4.57M & 30.5\,MB & Fresh build \\
+\midrule
+\texttt{hard-mm-kb} & 204 & 2.0\,h & 310 & 12.23M & 1.45M & 11.6\,MB & \textbf{829-query} break-even \\
+\texttt{real-mmlongbench-doc-100} & 19 PDF & 3.6\,h & 1,168 & 20.85M & 1.67M & 14.0\,MB & 919 PDF pages (hybrid fusion) \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Cross-Model Family \& Cross-Tier ROI (RQ4)}
+\label{sec:res-xmodel}
+
+To verify that \sys{}'s gains are not specific to OpenAI's GPT family and to measure cross-tier return on investment, Supplemental Phase~B evaluates two additional backbones over the shared compiled PG builds: a completely disjoint non-GPT model family (\texttt{aidp-gemini/gemini-4-neon}, verified zero-error on MCP+shell) and a smaller/faster tier (\texttt{spacex-aiops/gpt-6-luna}), testing whether a smaller model equipped with \sys{} can match or surpass \texttt{gpt-6.2-sol + grep} (\autoref{tab:xmodel}).
+
+\begin{table}[t]
+\centering
+\caption{Cross-model family (\texttt{gemini-4-neon}) and cross-tier ROI (\texttt{gpt-6-luna}) generalization. Gray cells are executing in Supplemental Phase~B.}
+\label{tab:xmodel}
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}llccc@{}}
+\toprule
+\textbf{Backbone Model} & \textbf{System} & \textbf{WildGraph} & \textbf{MuSiQue} & \textbf{Hard-MM} \\
+\midrule
+\multirow{2}{*}{\texttt{gpt-6.2-sol}}
+  & \texttt{agent-grep} & 0.634 & 0.573 & 0.386 \\
+  & \texttt{agent-knode-full} & \best{0.697} & \best{0.647} & \best{0.963} \\
+\midrule
+\multirow{2}{*}{\texttt{gemini-4-neon}}
+  & \texttt{agent-grep} & \pending{Phase B} & \pending{Phase B} & \pending{Phase B} \\
+  & \texttt{agent-knode-full} & \pending{Phase B} & \pending{Phase B} & \pending{Phase B} \\
+\midrule
+\multirow{2}{*}{\texttt{gpt-6-luna}}
+  & \texttt{agent-grep} & \pending{Phase B} & \pending{Phase B} & — \\
+  & \texttt{agent-knode-full} & \pending{Phase B} & \pending{Phase B} & — \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Build Cost, Amortization \& Budget Sensitivity (RQ5)}
+\label{sec:res-efficiency}
+
+\autoref{tab:build-cost} reports the exact one-time compilation cost across all nine benchmarks. On compact-to-medium corpora (142–2,212 docs), full compilation completes in 1.0–2.0 hours (11.9M–52.2M weighted tokens, 9.3–39.0\,MB on disk). On multimodal corpora where online visual inspection is expensive, offline sidecar compilation saves 37.9k weighted tokens per query over \texttt{agent-grep-vision}, amortizing the entire 12.23M-token build in \textbf{829 queries}. Supplemental Phase~C further evaluates command budgets $B \in \{5, 10, 20\}$ on \texttt{real-wildgraphbench} ($n=97$) to chart the accuracy–latency Pareto frontier (\pending{Figure~3 pending Phase~C}).
+

@@ -1,0 +1,10 @@
+\section{Discussion and Threats to Validity}
+\label{sec:discussion}
+
+\paragraph{When Is Knowledge Compilation Worth the Upfront Cost}
+Our results clarify the practical deployment boundary. For one-off ad-hoc questions over a small, purely textual directory, raw shell exploration (\texttt{agent-grep}) requires zero indexing cost and already outperforms flat RAG. Conversely, whenever a workspace is queried repeatedly, contains opaque visual assets or long mixed-layout PDFs (amortizing in $\sim$829 queries on \textsc{Hard-MM-KB}), requires low interactive latency (2.4$\times$–5.6$\times$ speedup), or involves cross-document numerical aggregation, longitudinal supersession, or 3–4-hop reasoning, offline multi-view compilation delivers decisive accuracy and latency returns.
+
+\paragraph{Threats to Validity}
+\emph{Judge bias:} Although we rely on LLM-as-a-judge for free-form synthesis and list matching, our judge (\texttt{claude-sonnet-5-5}) belongs to a strictly disjoint model family from all answering models, grades blindly with per-list batch size 1 and 3-judge tie-breaking, and achieves 90\%–100\% agreement under randomized re-order audits.
+\emph{Shared-build cross-model evaluation:} Our cross-model runs reuse the \texttt{gpt-6.2-sol}-compiled PostgreSQL index, modeling a shared enterprise knowledge base compiled once and queried by heterogeneous agents; measuring builder-model sensitivity across weaker extractors remains an important direction for future work.
+\emph{Single-turn external baselines:} LightRAG, HippoRAG~2, and Microsoft GraphRAG execute fixed retrieval-and-synthesis pipelines without shell tools; reporting both single-call (\texttt{knode-ask} vs.\ external KBs) and agentic tracks separates retrieval representation quality from interactive verification.

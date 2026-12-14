@@ -1,0 +1,69 @@
+\section{Controlled Evaluation Protocol and Benchmarks}
+\label{sec:protocol}
+
+To separate the value of compiled knowledge representations from confounding harness effects, we evaluate all systems under a strict controlled-ladder protocol enforced by automated unit tests and metering audits.
+
+\subsection{The Controlled Four-Arm Ladder}
+\label{sec:protocol-ladder}
+
+All agentic arms share \emph{one identical execution runner}: the same read-only sandbox, backbone model, reasoning effort (\texttt{build-\allowbreak effort=low}, \texttt{answer-\allowbreak effort=medium}), command budget ($B=10$ commands/tool calls in the main suite, plus $B \in \{5, 20\}$ sensitivity runs), unified tool-free \texttt{CLOSING\_TURN} when a session reaches $B+2$ commands (marking the answer \texttt{capped}), output contract (\texttt{Final answer:} line plus inline source citations), and blind judge. The prompt skeleton is byte-for-byte identical across arms, varying only in the single sentence describing what the workspace contains (\texttt{<HAS>}):
+\begin{itemize}
+    \item \textbf{Arm~A (\texttt{agent-grep})}: raw source files in the working directory; read-only shell only.
+    \item \textbf{Arm~B (\texttt{agent-rag})}: Arm~A plus one MCP tool \texttt{search(query, k)} backed by hybrid BM25+\texttt{bge-m3} retrieval over 1,200-character chunks.
+    \item \textbf{Arm~C (\texttt{agent-knode-wiki-sources})}: Arm~A plus \sys{}'s compiled \texttt{wiki/} alongside \texttt{raw/docs/}, instructed to orient via \texttt{wiki/index.md} and verify in sources.
+    \item \textbf{Arm~D (\texttt{agent-knode-full})}: wiki-first layout (no mandatory \texttt{index.md} detour), the seven structured MCP tools (plus \texttt{knode\_read} and \texttt{knode\_inspect\_image} on visual corpora), and the zero-LLM Preflight Knowledge Map.
+\end{itemize}
+For multimodal benchmarks, we define a three-arm multimodal track: strictly text-only \texttt{agent-grep}, \texttt{agent-grep-vision} (Arm~A plus a metered MCP \texttt{inspect\_image} tool calling the exact same Vision backend through the run's shim), and \texttt{agent-knode-full}.
+
+\subsection{Two Uncovered Isolation Failure Modes}
+\label{sec:protocol-isolation}
+
+During initial pilot evaluations, our command-trace auditor uncovered two severe evaluation-fairness bugs that are widespread in agentic IR harnesses:
+\begin{enumerate}
+    \item \textbf{Host Skill Discovery Leakage.} Modern coding-agent CLIs automatically scan global user directories (e.g., \texttt{\textasciitilde/.agents/skills/}). In our round-1 multimodal runs, host skills silently inflated every prompt by $\sim$4k tokens and caused 8~\texttt{agent-knode-full} sessions to touch host paths outside the staged corpus, triggering leak-audit voids. Enabling \texttt{skip\_host\_skill\_\allowbreak discovery=true} eliminated 100\% of host-skill leaks (8 $\rightarrow$ \textbf{0} across all subsequent runs).
+    \item \textbf{Silent Visual Tool Leakage in Text Baselines.} Coding-agent runtimes often expose a built-in native \texttt{view\_image} tool. When left enabled on \textsc{Hard-MM-KB}, the nominally ``text-only'' \texttt{agent-grep} baseline silently inspected PNG files and scored \textbf{0.991}, completely obscuring the true text-only floor. Explicitly disabling native vision (\texttt{features.view\_image=false}) on \texttt{agent-grep} exposed the true text-only score of \textbf{0.386} (a 60.5-point measurement distortion) while leaving \texttt{agent-grep-vision} to meter every visual inspection transparently through the evaluation shim (which was itself fixed to forward multimodal image payloads and include image SHA-256 digests in its reply cache key).
+\end{enumerate}
+
+\subsection{Blind Judging, Audits, and Statistical Testing}
+\label{sec:protocol-stats}
+
+To eliminate self-preference bias, every run is graded blindly by \texttt{claude-sonnet-5-5}—a model family strictly disjoint from our primary (\texttt{gpt-6.2-sol}) and cross-model (\texttt{gemini-4-neon}, \texttt{gpt-6-luna}) answering backbones—with \texttt{--judge-list-batch 1} so each list-synthesis verdict is graded independently. Contested items trigger a three-judge panel tie-breaker, and a seeded randomized re-order audit (\texttt{--judge-audit}, $\ge 5\%$ and at least 20 verdicts per pass) measures judge stability (achieving \textbf{90\%–100\%} exact agreement across all packs).
+
+Correctness is scaled to $[0, 1]$. All arm contrasts ($\text{B}-\text{A}$, $\text{C}-\text{A}$, $\text{D}-\text{C}$, $\text{D}-\text{B}$, $\text{D}-\text{A}$) are paired over the exact intersection of scored questions using paired bootstrap 95\% confidence intervals, two-sided permutation/bootstrap $p$-values with Holm-Bonferroni correction~\cite{holm1979simple} across contrasts, and Minimum Detectable Effect (MDE at $\alpha=0.05$, power $0.80$) so underpowered ties are never misread as equivalence.
+
+\subsection{Benchmark Suite (9 Packs, 1,045 Tasks)}
+\label{sec:protocol-packs}
+
+\autoref{tab:packs} summarizes our nine evaluation packs spanning seven text benchmarks (909 tasks) and two multimodal benchmarks (136 tasks). Alongside established public datasets—\textsc{MuDABench} (full corporate annual reports), \textsc{BEAM-1M} (1M-token longitudinal dialogues), \textsc{Wiki-Hops} (high-fanout multi-hop), \textsc{WildGraphBench}~\cite{wu2025wildgraphbench}, \textsc{MuSiQue-Deep}~\cite{trivedi2022musique} (3–4-hop chains), \textsc{GraphRAG-Bench}~\cite{xiang2025graphragbench}, and \textsc{MMLongBench-Doc}~\cite{ma2024mmlongbench}—we contribute two deterministic diagnostic suites:
+\begin{itemize}
+    \item \textbf{\textsc{Hard-KB-v4}} (142 docs, 35 tasks): opaque bulletin paths with heavy routine filler testing nine separation families (alias, cross-lingual, paraphrase, non-lexical hop, stale/update, conflict, structured aggregation, lookalike, unanswerable).
+    \item \textbf{\textsc{Hard-MM-KB}} (180 Markdown bulletins + 24 rendered PNGs, 36 tasks): deterministic cross-modal KB benchmark covering six families—embedded flowcharts (\texttt{deep-hop}), superseding chat screenshots (\texttt{stale}), opaque-named standalone scans (\texttt{single-hop}), multi-image medical/datacenter/KPI chart aggregation (\texttt{multi-hop}), chronological cross-chart ordering (\texttt{timeline}), and cross-modal abstention (\texttt{unanswerable}).
+\end{itemize}
+
+\begin{table*}[t]
+\centering
+\caption{Overview of the nine evaluation benchmark packs (909 text tasks + 136 multimodal tasks). All packs use \texttt{bge-m3} (1024-d) embeddings, PostgreSQL+pgvector indexes, command budget $B=10$, seed 0, and blind \texttt{claude-sonnet-5-5} judging.}
+\label{tab:packs}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}llrrrl@{}}
+\toprule
+\textbf{Track} & \textbf{Benchmark Pack} & \textbf{Docs} & \textbf{Size (Chars)} & \textbf{Tasks} & \textbf{Primary Reasoning Families} \\
+\midrule
+\multirow{7}{*}{\textbf{Text}}
+  & \texttt{hard-kb-v4} & 142 & 0.67M & 35 & 9 separation families (alias, stale, conflict, cross-lingual, structured) \\
+  & \texttt{real-mudabench} & 397 & 101.48M & 107 & Cross-document financial aggregation (\texttt{aggregate}, \texttt{aggregation}) \\
+  & \texttt{memory-beam-1m-120} & 3,883 & 161.56M & 120 & 1M-token memory (temporal, update, conflict, style, needs, global, abstain) \\
+  & \texttt{real-wiki-hops-300} & 4,025 & 119.60M & 150 & Deep multi-hop, comparison, numeric, temporal, fan-out aggregation \\
+  & \texttt{real-wildgraphbench} & 193 & 8.18M & 97 & Wild-source web graph (\texttt{single-hop}, \texttt{multi-hop}, \texttt{global} synthesis) \\
+  & \texttt{public-musique-deep-200} & 2,212 & 1.17M & 200 & 3–4-hop compositional chains (\texttt{deep-hop}) \\
+  & \texttt{real-graphrag-bench-200} & 278 & 5.88M & 200 & Textbook/medical graph QA (\texttt{single-hop}, \texttt{multi-hop}, \texttt{global}) \\
+\midrule
+\multirow{2}{*}{\textbf{MM}}
+  & \texttt{hard-mm-kb} & 204 & 3.09M & 36 & 180 MD + 24 PNG: flowcharts, scans, KPI charts, superseding chats, abstain \\
+  & \texttt{real-mmlongbench-doc-100} & 19 PDF & 57.49M & 100 & 919 real PDF pages: visual/text single-hop, cross-page multi-hop, abstain \\
+\midrule
+\multicolumn{2}{@{}l}{\textbf{Total}} & \textbf{11,353} & \textbf{459.13M} & \textbf{1,045} & \textbf{7 text packs (909) + 2 multimodal packs (136)} \\
+\bottomrule
+\end{tabular}
+\end{table*}
