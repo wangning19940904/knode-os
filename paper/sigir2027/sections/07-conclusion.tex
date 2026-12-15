@@ -1,0 +1,4 @@
+\section{Conclusion}
+\label{sec:conclusion}
+
+We evaluated knowledge-base compilation for coding agents via \sys{} and a controlled four-arm ladder across nine text and multimodal benchmarks (1,045 tasks) and three backbones. Strong shell agents already outperform static GraphRAG pipelines and neutralize flat RAG and static wikis. Consistent gains—sweeping 7/7 text packs (5/7 Holm-significant), beating LightRAG/HippoRAG~2/MS GraphRAG by +9.3–38.2 pts, winning 5/5 cross-model/tier pairs, dominating $B{\in}\{5,10,20\}$, accelerating latency 2.4$\times$–5.6$\times$, and lifting multimodal QA to 0.963–0.989—require lineage-scoped structured views surfaced via a zero-LLM Preflight Map and shell+MCP verification. Finally, harness hygiene (host-skill suppression, disabling native \texttt{view\_image} on text baselines, and premise-consistency abstention) shifts accuracy by 32–60 pts, underscoring the need for audited isolation in agentic IR evaluation.

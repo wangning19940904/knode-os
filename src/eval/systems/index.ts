@@ -1,7 +1,7 @@
 import { agentGrep, agentGrepCatalog, agentGrepVision } from './agents.js';
 import { LADDER_ARMS } from './briefs.js';
 import { externalSystem, EXTERNAL_SYSTEMS } from './external.js';
-import { agentKnode, agentKnodeDelegate, agentKnodeFull, agentKnodePreflight, agentKnodeWiki, agentKnodeWikiFirst, agentKnodeWikiSources, knodeAsk, knodeAskHops, knodeSag } from './knode.js';
+import { agentKnode, agentKnodeDelegate, agentKnodeFull, agentKnodeMmNoInspect, agentKnodeNoPreflight, agentKnodePreflight, agentKnodeSearchOnly, agentKnodeWiki, agentKnodeWikiFirst, agentKnodeWikiSources, knodeAsk, knodeAskHops, knodeSag } from './knode.js';
 import { agentGrepNotes, agentKnodeLearn, knodeAskLearn, knodeAskLearnReview } from './learning.js';
 import { llmWiki, llmWikiSources } from './llm-wiki.js';
 import { agentRag, ragBm25, ragHybrid, ragVector } from './rag.js';
@@ -20,6 +20,9 @@ export const SYSTEMS: Record<string, () => SystemUnderTest> = {
   'agent-knode-full': agentKnodeFull,
   'agent-knode-delegate': agentKnodeDelegate,
   'agent-knode-preflight': agentKnodePreflight,
+  'agent-knode-no-preflight': agentKnodeNoPreflight,
+  'agent-knode-search-only': agentKnodeSearchOnly,
+  'agent-knode-mm-no-inspect': agentKnodeMmNoInspect,
   'agent-wiki': llmWiki,
   'agent-wiki-sources': llmWikiSources,
   'agent-grep': agentGrep,
@@ -64,7 +67,7 @@ export const SYSTEM_TRACKS: Record<string, readonly string[]> = {
  * and the two arms that each change one thing of a ladder arm (docs/design/38 §5.2): arm C with leave to answer
  * from the pages, and arm A with a catalog of its documents.
  */
-export const DIAGNOSTIC_SYSTEMS = ['agent-knode', 'agent-knode-wiki', 'knode-ask-hops', 'agent-knode-wiki-first', 'agent-grep-catalog', 'agent-grep-vision', 'agent-knode-delegate', 'agent-knode-preflight'] as const;
+export const DIAGNOSTIC_SYSTEMS = ['agent-knode', 'agent-knode-wiki', 'knode-ask-hops', 'agent-knode-wiki-first', 'agent-grep-catalog', 'agent-grep-vision', 'agent-knode-delegate', 'agent-knode-preflight', 'agent-knode-no-preflight', 'agent-knode-search-only', 'agent-knode-mm-no-inspect'] as const;
 
 /** System ids with every track name replaced by its systems, in order, each once. */
 export function expandSystems(ids: readonly string[]): string[] {

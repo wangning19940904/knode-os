@@ -1,0 +1,10 @@
+\section{Discussion and Threats to Validity}
+\label{sec:discussion}
+
+\paragraph{Deployment Boundary}
+For one-off queries over small text folders, \texttt{agent-grep} needs zero build cost and already beats flat RAG and static GraphRAG. For repeated queries, opaque images/long PDFs (90–829-query amortization), tight budgets ($B{=}5$), lighter tiers (\texttt{gpt-6-luna}), low-latency serving (2.4$\times$–5.6$\times$), or aggregation/supersession/3–4-hop synthesis, offline multi-view compilation delivers decisive returns.
+
+\paragraph{Threats to Validity}
+\emph{Judge bias:} \texttt{claude-sonnet-5-5} is disjoint from all answering families, grades blindly (\texttt{batch=1}) with 3-judge tie-breaking, and reaches 90\%–100\% audit agreement.
+\emph{Shared builds:} Cross-model runs reuse \texttt{gpt-6.2-sol} PG builds (modeling a shared KB); builder-model sensitivity is future work.
+\emph{External baselines:} LightRAG, HippoRAG~2, and MS GraphRAG run fixed single-turn pipelines; reporting both single-call (\texttt{knode-ask}) and agentic tracks separates representation from verification.

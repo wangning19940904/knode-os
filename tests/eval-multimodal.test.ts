@@ -20,7 +20,7 @@ import { PackWriter } from '../src/eval/packs/writer.js';
 import { taskPrompt } from '../src/eval/prompts.js';
 import { type ChatBackend, type ChatRequest, extractContentImages, startShim } from '../src/eval/shim.js';
 import { hasVisualAssets } from '../src/eval/systems/agents.js';
-import { DIAGNOSTIC_SYSTEMS, SYSTEM_TRACKS, SYSTEMS } from '../src/eval/systems/index.js';
+import { DEFAULT_SYSTEMS, DIAGNOSTIC_SYSTEMS, makeSystems, SYSTEM_TRACKS, SYSTEMS } from '../src/eval/systems/index.js';
 import { inspectVisualAsset } from '../src/ingest/visual-inspect.js';
 import { CODEX_SERVICES_OFF } from '../src/llm/cli.js';
 import { textPdf } from './helpers/pdf.js';
@@ -306,5 +306,17 @@ describe('multimodal & eval isolation hardening', () => {
       },
     });
     expect(seenSystem).toContain('PREMISE NOT MET:');
+  });
+
+  it('registers fine-grained ablation arms as diagnostic systems without altering default systems', () => {
+    const ablations = ['agent-knode-no-preflight', 'agent-knode-search-only', 'agent-knode-mm-no-inspect'] as const;
+    for (const id of ablations) {
+      expect(SYSTEMS[id]).toBeTypeOf('function');
+      expect(DIAGNOSTIC_SYSTEMS).toContain(id);
+      expect(DEFAULT_SYSTEMS).not.toContain(id);
+    }
+    const built = makeSystems([...ablations]);
+    expect(built.map((s) => s.id)).toEqual([...ablations]);
+    expect(built.every((s) => s.group === 'knode' && s.kind === 'agent')).toBe(true);
   });
 });
