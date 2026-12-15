@@ -7,7 +7,7 @@
     ybar=1.8pt,
     bar width=5.5pt,
     width=\linewidth,
-    height=4.8cm,
+    height=4.3cm,
     ylabel={Paired $\Delta$ Correctness (pts)},
     ylabel style={font=\sffamily\scriptsize},
     symbolic x coords={Hard-KB, WildGraph, MuSiQue-200, GraphRAG-200},
@@ -38,23 +38,23 @@
 \begin{tikzpicture}
 \begin{axis}[
     xbar,
-    bar width=7.5pt,
+    bar width=6.8pt,
     width=\linewidth,
-    height=4.8cm,
+    height=4.3cm,
     xlabel={Paired $\Delta$ Correctness: Arm D $-$ Arm A (pts)},
     xlabel style={font=\sffamily\scriptsize},
     symbolic y coords={GraphRAG-200, Hard-KB-v4, Wiki-Hops, WildGraph, BEAM-1M, MuSiQue-200, MuDABench},
     ytick=data,
     yticklabel style={font=\sffamily\scriptsize},
     xticklabel style={font=\sffamily\scriptsize},
-    xmin=0, xmax=18.2,
-    enlarge y limits=0.12,
+    xmin=0, xmax=18.8,
+    enlarge y limits=0.15,
     xmajorgrids=true,
     grid style={dashed, gray!35},
     nodes near coords,
     nodes near coords align={horizontal},
     point meta=explicit symbolic,
-    every node near coord/.append style={font=\sffamily\scriptsize},
+    every node near coord/.append style={font=\sffamily\scriptsize, anchor=west, xshift=2pt},
 ]
 \addplot[fill=teal!65, draw=teal!85!black] coordinates {
     (2.5,GraphRAG-200) [+2.5 (4.1$\times$)]

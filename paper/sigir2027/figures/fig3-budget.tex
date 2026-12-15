@@ -1,0 +1,53 @@
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=\linewidth,
+    height=3.85cm,
+    xlabel={Mean Tool Calls per Query},
+    ylabel={Correctness (\texttt{real-wildgraphbench})},
+    xlabel style={font=\sffamily\scriptsize},
+    ylabel style={font=\sffamily\scriptsize},
+    xticklabel style={font=\sffamily\scriptsize},
+    yticklabel style={font=\sffamily\scriptsize},
+    xmin=2.9, xmax=7.3,
+    ymin=0.608, ymax=0.720,
+    grid=both,
+    grid style={dashed, gray!35},
+    legend style={at={(0.5,1.03)}, anchor=south, legend columns=2, font=\sffamily\scriptsize, draw=none, /tikz/every even column/.append style={column sep=6pt}},
+]
+\addplot[
+    color=teal!80!black,
+    mark=*,
+    mark size=2.4pt,
+    thick,
+] coordinates {
+    (3.5, 0.686)
+    (4.7, 0.697)
+    (5.1, 0.692)
+};
+\addplot[
+    color=gray!70!black,
+    mark=square*,
+    mark size=2.2pt,
+    thick,
+    dashed,
+] coordinates {
+    (4.1, 0.629)
+    (5.7, 0.634)
+    (6.6, 0.648)
+};
+\node[font=\sffamily\tiny, color=teal!80!black, anchor=south] at (axis cs:3.5,0.689) {$B{=}5$ (0.686)};
+\node[font=\sffamily\tiny, color=teal!80!black, anchor=south] at (axis cs:4.7,0.700) {$B{=}10$ (0.697)};
+\node[font=\sffamily\tiny, color=teal!80!black, anchor=west] at (axis cs:5.2,0.692) {$B{=}20$ (0.692)};
+\node[font=\sffamily\tiny, color=gray!70!black, anchor=north] at (axis cs:4.1,0.626) {$B{=}5$ (0.629)};
+\node[font=\sffamily\tiny, color=gray!70!black, anchor=north] at (axis cs:5.7,0.631) {$B{=}10$ (0.634)};
+\node[font=\sffamily\tiny, color=gray!70!black, anchor=north] at (axis cs:6.55,0.645) {$B{=}20$ (0.648)};
+\draw[->, >=Stealth, orange!85!black, thick, dotted] (6.48, 0.652) -- (3.65, 0.683)
+    node[midway, sloped, above, font=\sffamily\tiny, color=orange!80!black] {+3.8 pts, $-$47\% calls};
+\legend{\texttt{agent-knode-full} (Arm~D), \texttt{agent-grep} (Arm~A)}
+\end{axis}
+\end{tikzpicture}
+\caption{Command-budget Pareto frontier on \texttt{real-wildgraphbench} ($n=97$, $B \in \{5,10,20\}$). Arm~D dominates Arm~A at every budget ($p \le 0.029$); \sys{} at $B{=}5$ beats \texttt{agent-grep} at $B{=}20$ by $+3.8$ pts with nearly half the tool calls.}
+\label{fig:budget-pareto}
+\end{figure}
